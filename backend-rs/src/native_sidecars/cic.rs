@@ -42,6 +42,7 @@ pub const DEFAULT_CANCEL_PATH: &str = "/fr/banque/async/otp/SOSD_OTP_CancelTrans
 pub const FORMAT_CHANGED: &str = "UPSTREAM_FORMAT_CHANGED";
 pub const CHECKING_CATEGORY: &str = "comptes courants";
 pub const SAVINGS_CATEGORY: &str = "livrets et comptes d'épargne";
+const LOANS_CATEGORY: &str = "crédits";
 
 const ACTION_NEEDED_MARKERS: &[&str] = &[
     "conditions-generales",
@@ -1166,6 +1167,23 @@ pub fn parse_accounts_listing(page: &str) -> Result<AccountsListing, AccountsFor
                 FORMAT_CHANGED,
                 "Account data outside a recognized account row",
             ));
+        }
+
+        // Loan rows have numbers and outstanding balances. Only skip a distinct
+        // table: a missing </table> could otherwise hide the following accounts.
+        if category == LOANS_CATEGORY {
+            if UNPARSED_OPEN_RE
+                .captures_iter(body)
+                .any(|tag| tag["tag"].eq_ignore_ascii_case("table"))
+                || CAPTION_RE.find_iter(body).nth(1).is_some()
+            {
+                return Err(AccountsFormatError::new(
+                    FORMAT_CHANGED,
+                    "Ambiguous loan table on the accounts page",
+                ));
+            }
+            skipped.push(category);
+            continue;
         }
 
         for row_cap in ROW_RE.captures_iter(body) {

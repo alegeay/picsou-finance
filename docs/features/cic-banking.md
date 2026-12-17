@@ -1,6 +1,6 @@
 # Feature: CIC and Crédit Mutuel online-banking sync (livrets)
 
-> Last updated: 2026-12-17
+> Last updated: 2026-12-18
 
 ## Context
 
@@ -36,8 +36,12 @@ confirmation. Employee savings (`cmes-auth`) has a separate session and still us
   captioned "Liste des comptes liés à la catégorie : …". "Comptes courants" rows are `CHECKING`;
   "Livrets et comptes d'épargne" rows are typed from their label (Livret A, LDDS, LEP, Livret Jeune,
   PEL, CEL, else `SAVINGS`). Product labels ignore accents and typographic apostrophes. Category
-  names accept straight and typographic apostrophes. Tables
-  outside these categories are skipped only when their rows contain no account-number markers
+  names accept straight and typographic apostrophes.
+  The native connector also recognizes the exact category "Crédits" after HTML decoding
+  and case normalization. It skips loans even when their rows show numbers and outstanding
+  balances. They never enter `categoriesRead`. A nested table, a second caption or account
+  data outside a complete row makes this table ambiguous and fails the whole page.
+  Other categories are skipped only when their rows contain no account-number markers
   or balance data. A product title alone, such as "Vos contrats et nos offres", can be a
   contract or offer link without a balance, including when accompanied by an empty `ei_sdsf_solde` cell.
   An actual `doux` account-number
@@ -238,7 +242,9 @@ two in Settings → Accounts.
 - `backend-rs/tests/integration/native_sidecars_a.rs` exercises first login and account
   imports through the default configuration, site isolation, second factors, remembered
   devices, renewal of a Python-format session and scheduled reuse the next day.
-  It also checks incomplete pages, hidden markup, unknown balances and privacy of parser errors.
+  Both simulated banks include a loan between the checking and savings tables. The tests
+  also cover incomplete pages, ambiguous loan tables, hidden markup, unknown balances
+  and privacy of parser errors.
 - `backend-rs/tests/integration/connectors/cic.rs` uses an explicit HTTP override.
   It covers legacy listing fallback, category-aware closure, failed imports, login
   quotas, member isolation and session revocation.

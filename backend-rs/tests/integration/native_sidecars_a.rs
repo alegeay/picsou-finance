@@ -1664,7 +1664,19 @@ fn cic_accounts_table(category: &str, rows: &str) -> String {
     )
 }
 
-fn cic_accounts_page() -> String {
+fn cic_loans_table() -> String {
+    cic_accounts_table(
+        "Cr&#233;dits",
+        &cic_account_row(
+            4,
+            "PRÊT IMMOBILIER",
+            "10000 000123456 05",
+            "-8&nbsp;500,00 EUR",
+        ),
+    )
+}
+
+fn cic_accounts_page(extra: &str) -> String {
     let checking = cic_accounts_table(
         "Comptes courants",
         &cic_account_row(
@@ -1697,7 +1709,7 @@ fn cic_accounts_page() -> String {
 <caption class="invisible"><span class="invisible">Liste des comptes li&#233;s &#224; la cat&#233;gorie : Autres contrats li&#233;s</span></caption>
 <tbody><tr><td><a href="/lien">XXXX1234 Épargne Retraite</a></td><td></td></tr></tbody></table>"#;
     format!(
-        r#"<html><body>{CIC_LOGOUT}<form id="I0:P:F" method="post">{checking}{savings}{other}</form></body></html>"#
+        r#"<html><body>{CIC_LOGOUT}<form id="I0:P:F" method="post">{checking}{extra}{savings}{other}</form></body></html>"#
     )
 }
 
@@ -1779,7 +1791,7 @@ fn cic_accounts_parser_matches_python_security_and_edge_cases() {
     );
 
     // Standard full page
-    let page = cic_accounts_page();
+    let page = cic_accounts_page("");
     let (accounts, skipped, categories) = cic::parse_accounts_listing(&page).unwrap();
     assert_eq!(accounts.len(), 4);
     assert_eq!(accounts[0].id, "1000000012345601");
@@ -1854,6 +1866,44 @@ fn cic_accounts_parser_matches_python_security_and_edge_cases() {
     assert!(!err.message.contains("12 500"));
     assert!(err.message.contains(&"c".repeat(60)));
     assert!(!err.message.contains(&"c".repeat(61)));
+}
+
+#[test]
+fn cic_skips_only_a_separate_credits_table_without_certifying_savings() {
+    let checking = cic_accounts_table(
+        "Comptes courants",
+        &cic_account_row(0, "COMPTE COURANT", "10000 000123456 01", "+1,00 EUR"),
+    );
+    let loans = cic_loans_table();
+    let listing = |extra: &str| {
+        cic::parse_accounts_listing(&format!("<html><body>{checking}{extra}</body></html>"))
+    };
+
+    for label in ["Crédits", "CR&#201;DITS"] {
+        let (accounts, skipped, categories) =
+            listing(&loans.replace("Cr&#233;dits", label)).unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].account_type, "CHECKING");
+        assert_eq!(skipped, ["crédits"]);
+        assert_eq!(categories, ["CHECKING"]);
+    }
+
+    for label in ["Crédits et livrets", "Crédit", ""] {
+        let err = listing(&loans.replace("Cr&#233;dits", label)).unwrap_err();
+        assert_eq!(err.code, cic::FORMAT_CHANGED);
+    }
+
+    let ambiguous = loans.replace("<tbody>", "<caption>Comptes courants</caption><tbody>");
+    assert_eq!(listing(&ambiguous).unwrap_err().code, cic::FORMAT_CHANGED);
+    let broken_row = loans.replace("</tr>", "");
+    assert_eq!(listing(&broken_row).unwrap_err().code, cic::FORMAT_CHANGED);
+
+    // A missing closing tag must not let the loans table hide the following savings.
+    let broken = cic_accounts_page(&loans.replace("</table>", ""));
+    assert_eq!(
+        cic::parse_accounts(&broken).unwrap_err().code,
+        cic::FORMAT_CHANGED
+    );
 }
 
 #[test]
@@ -1987,7 +2037,8 @@ impl Respond for CicFakeBank {
                 .insert_header("location", "/fr/banque/pageaccueil.html");
         }
         if p == "/fr/banque/pageaccueil.html" || p == cic::ACCOUNTS_PATH {
-            return ResponseTemplate::new(200).set_body_string(cic_accounts_page());
+            return ResponseTemplate::new(200)
+                .set_body_string(cic_accounts_page(&cic_loans_table()));
         }
         ResponseTemplate::new(404)
     }
@@ -2438,7 +2489,7 @@ pub(crate) fn assert_never_panics(
 #[test]
 fn cic_parsers_never_panic_on_a_mangled_page() {
     let pages = [
-        cic_accounts_page(),
+        cic_accounts_page(&cic_loans_table()),
         CIC_LOGIN_PAGE.to_owned(),
         CIC_MOBILE_MFA.to_owned(),
         CIC_SMS_MFA.to_owned(),
