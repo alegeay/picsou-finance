@@ -20,6 +20,7 @@ interface Props {
   error?: string
 }
 
+const unassignedLoans = Symbol('unassignedLoans')
 const withoutBorrower = (row: CicAccountChoice) => row.type === 'LOAN' && !row.holder
 
 /** A holder groups checkboxes, never permissions. Each bank account has its own id. */
@@ -33,10 +34,10 @@ export function CicAccountSelection({ data, connected, busy: saving, onSave, err
   const payers = data.accounts.filter(a => a.type === 'CHECKING' && a.holder)
   const canLink = payers.length > 0 && data.accounts.some(withoutBorrower)
   // Regroup after saving, so a loan stays under the cursor while editing its payer.
-  const groups = new Map<string, CicAccountChoice[]>()
+  const groups = new Map<string | symbol, CicAccountChoice[]>()
   const holderFor = (row: CicAccountChoice) => row.holder ?? payers.find(a => a.id === row.paymentAccountId)?.holder
   for (const account of data.accounts) {
-    const key = holderFor(account)?.toUpperCase() ?? ''
+    const key = holderFor(account)?.toUpperCase() ?? (canLink && withoutBorrower(account) ? unassignedLoans : '')
     if (!groups.has(key)) groups.set(key, [])
     groups.get(key)!.push(account)
   }
@@ -98,14 +99,14 @@ export function CicAccountSelection({ data, connected, busy: saving, onSave, err
         {!data.restricted && <Text type="supporting" color="secondary">{t('sync.cic.selection.future')}</Text>}
         {data.loansIncomplete && <Text type="supporting">{t('sync.cic.selection.loansIncomplete')}</Text>}
         {canLink && <Text type="supporting" color="secondary">{t('sync.cic.selection.explainPayment')}</Text>}
-        {groups.get('')?.some(a => !canLink || !withoutBorrower(a)) && (
+        {groups.has('') && (
           <Text type="supporting" color="secondary">{t('sync.cic.selection.missingHolder')}</Text>
         )}
       </div>
       <div className="flex flex-col gap-4">
-        {[...groups.values()].map((rows, index) => {
+        {[...groups].map(([key, rows], index) => {
           const holder = holderFor(rows[0])
-          const unknown = canLink && rows.every(withoutBorrower) ? 'sync.cic.selection.unassignedLoans' : 'sync.cic.selection.unknown'
+          const unknown = key === unassignedLoans ? 'sync.cic.selection.unassignedLoans' : 'sync.cic.selection.unknown'
           const label = !holder ? t(unknown)
             : privacy ? t('sync.cic.selection.privateHolder', { number: index + 1 }) : holder
           const all = rows.every(row => selected.has(row.id))
@@ -144,7 +145,7 @@ export function CicAccountSelection({ data, connected, busy: saving, onSave, err
                         {details && <Text type="supporting" color="secondary" className="shrink-0">{details}</Text>}
                       </div>
                       {canLink && withoutBorrower(row) && (
-                        <div className="flex min-w-0 flex-col items-start gap-2 @sm:pl-8">
+                        <div role="group" aria-label={name} className="flex min-w-0 flex-col items-start gap-2 @sm:pl-8">
                           <Selector
                             id={`cic-payment-${row.id}`}
                             label={t('sync.cic.selection.payment')}

@@ -54,6 +54,25 @@ describe('CIC account selection', () => {
   beforeEach(() => vi.clearAllMocks())
   afterEach(() => useAppStore.getState().setHideAmounts(false))
 
+  it('keeps unnamed deposits separate from loans to link and identifies each loan’s controls', async () => {
+    const works = { ...accounts[2], id: 'e', name: 'Prêt travaux', lastDigits: '1105', holder: undefined }
+    mount({ ...loanChoices, accounts: [...loanChoices.accounts, accounts[3], works] })
+    const loans = await screen.findByRole('group', { name: 'sync.cic.selection.unassignedLoans' })
+    const unknown = screen.getByRole('group', { name: 'sync.cic.selection.unknown' })
+    expect(within(unknown).getByRole('checkbox', { name: /LDDS/ })).toBeInTheDocument()
+    expect(within(unknown).queryByRole('combobox')).not.toBeInTheDocument()
+    expect(within(loans).getAllByRole('checkbox')).toHaveLength(2)
+    const details = within(loans).getByRole('group', { name: /Prêt travaux.*1105/ })
+    post.mockResolvedValueOnce({ data: { paymentAccountId: 'b' } })
+    fireEvent.click(within(details).getByRole('button', { name: 'sync.cic.selection.lookup' }))
+    await within(details).findByText('sync.cic.selection.match')
+    expect(post).toHaveBeenCalledWith('/cic/loan-payment-account', { revision: 'v1', loanId: 'e' }, expect.anything())
+    expect(within(details).getByRole('combobox')).toHaveTextContent('Lou Test')
+    const home = within(loans).getByRole('group', { name: /Prêt immobilier.*1103/ })
+    expect(within(home).getByRole('combobox')).not.toHaveTextContent('Lou Test')
+    expect(put).not.toHaveBeenCalled()
+  })
+
   it('only looks up the chosen loan and saves the suggested payer without changing the selection', async () => {
     mount(loanChoices)
     const lookup = await screen.findByRole('button', { name: 'sync.cic.selection.lookup' })

@@ -34,11 +34,14 @@ successful sync adds any available holder labels and discovers loans.
 
 ### Loans without a named borrower
 
-For each such loan, choose a **Repayment account** from the member's known current
-accounts. This also works offline. **Look up at bank** asks the native connector for
-a suggestion using the active session. It reads a fresh overview and opens only the
-chosen loan's consultation link on the same bank. The link must identify a single
-account (`webid` or `rib`) on an allowed path. It never submits a form or starts a new login. Ordinary and scheduled syncs do not open loan details.
+When at least one current account has a named holder, **Unlinked loans** appears
+separately from deposits with no known holder. Each loan has its own
+**Repayment account** selector, which also works offline. **Look up at bank**
+asks the native connector for a suggestion using the active session. It reads a fresh
+overview and opens only the chosen loan's consultation link on the same bank.
+The link must identify a single account (`webid` or `rib`) on an allowed path.
+It never submits a form or starts a new login. Ordinary and scheduled syncs do not
+open loan details.
 
 The reader checks the full branch and account number in an explicitly labelled debit
 field, RIB or French IBAN. It validates check digits when supplied. A masked number,
