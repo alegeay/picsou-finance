@@ -175,6 +175,7 @@ export function loanFacts(
   locale: string,
   t: TFunction,
   money: MoneyFormatter,
+  bankPrincipal = false,
 ): { facts: SummaryFact[]; footnote?: string } {
   const footnote = sharePercent != null && sharePercent < 100
     ? t('debt.facts.coOwnedNote', { percent: formatShare(sharePercent, locale) })
@@ -190,21 +191,24 @@ export function loanFacts(
       })
       : t('debt.facts.withInterest', { interest: money.amount(summary.monthlyInterest) })
     : undefined
-  facts.push({ id: 'payment', label: t('debt.monthlyPayment'), value: money.amount(summary.monthlyPayment), detail: interestDetail })
+  const partial = bankPrincipal && !summary.totalInstallments
+  if (!partial || summary.monthlyPayment > 0) {
+    facts.push({ id: 'payment', label: t('debt.monthlyPayment'), value: money.amount(summary.monthlyPayment), detail: interestDetail })
+  }
   if (summary.endDate) {
     facts.push({
       id: 'end',
       label: t('debt.facts.end'),
       // "août 2043": the day of the last payment says nothing a month does not.
       value: getCachedDateTimeFormat(locale, 'month-year-long', { month: 'long', year: 'numeric' }).format(toDate(summary.endDate)),
-      detail: t('debt.facts.paymentsLeft', { count: summary.remainingInstallments }),
+      detail: partial ? undefined : t('debt.facts.paymentsLeft', { count: summary.remainingInstallments }),
     })
   }
   const remainingCost = Math.max(
     0,
     summary.totalInterestCost + summary.totalInsuranceCost - summary.interestRepaid - summary.insuranceRepaid,
   )
-  facts.push({
+  if (!partial) facts.push({
     id: 'remainingCost',
     label: t('debt.facts.remainingCost'),
     value: money.amount(remainingCost),

@@ -215,7 +215,7 @@ export const sidecarProviders = {
 
   cic: {
     queryKey: syncKeys.cic(),
-    refreshOnSuccess: PORTFOLIO_VIEWS,
+    refreshOnSuccess: [...PORTFOLIO_VIEWS, ['loan-summary']],
     ...loginFlow(cicApi),
     initiate: ({ login, password, bank }: Credentials) =>
       cicApi.initiateAuth(login, password, bank === 'CREDIT_MUTUEL' ? bank : 'CIC'),

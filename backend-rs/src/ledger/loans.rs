@@ -9,7 +9,8 @@ use serde::Serialize;
 
 use crate::ledger::access;
 use crate::ledger::decimal::{HALF_UP, decimal64, divide, divide64, multiply64, pow64, set_scale};
-use crate::ledger::model::Debt;
+use crate::ledger::model::{Account, AccountType, Debt};
+use crate::ledger::providers::is_cic_loan;
 
 const TWELVE: Decimal = Decimal::from_parts(12, 0, 0, false, 0);
 
@@ -365,6 +366,62 @@ fn empty_schedule(debt: &Debt) -> LoanScheduleResponse {
         },
         schedule: Vec::new(),
     }
+}
+
+/// A prepayment or a deferral can put the contract and the actual debt out of step.
+/// Keep the projected installments intact and reconcile the principal before sharing it.
+pub fn for_account(
+    account: &Account,
+    debt: &Debt,
+    today: NaiveDate,
+) -> Result<LoanScheduleResponse, LoanScheduleError> {
+    if !is_cic_loan(account) {
+        return try_compute(debt, today);
+    }
+    // Missing terms never imply an interest-free loan or an insurance-only installment.
+    let mut result = if checked_term(debt.start_date, debt.end_date)?.is_some()
+        && debt.interest_rate.is_some()
+    {
+        try_compute(debt, today)?
+    } else {
+        empty_schedule(debt)
+    };
+    let summary = &mut result.summary;
+    summary.remaining_balance = checked_set_scale(account.current_balance, 2, HALF_UP)?;
+    summary.capital_repaid =
+        (summary.total_capital_cost - summary.remaining_balance).max(Decimal::ZERO);
+    summary.capital_repaid_pct = if summary.total_capital_cost > Decimal::ZERO {
+        checked_divide(
+            summary
+                .capital_repaid
+                .checked_mul(Decimal::ONE_HUNDRED)
+                .ok_or(LoanScheduleError::Overflow)?,
+            summary.total_capital_cost,
+            2,
+            HALF_UP,
+        )?
+    } else {
+        Decimal::ZERO
+    };
+    summary.total_repaid = summary
+        .capital_repaid
+        .checked_add(summary.interest_repaid)
+        .and_then(|v| v.checked_add(summary.insurance_repaid))
+        .ok_or(LoanScheduleError::Overflow)?;
+    Ok(result)
+}
+
+/// Whether the schedule supplies the live value in place of the balance stored on the account.
+pub fn scheduled_balance(account: &Account, debt: &Debt, today: NaiveDate) -> Option<Decimal> {
+    (account.account_type == AccountType::Loan && !is_cic_loan(account) && has_schedule(debt))
+        .then(|| compute_remaining_balance(debt, today))
+}
+
+pub fn monthly_payment_for(account: &Account, debt: &Debt) -> Option<Decimal> {
+    if is_cic_loan(account) && debt.interest_rate.is_none() && debt.monthly_payment.is_none() {
+        return None;
+    }
+    resolve_monthly_payment(debt)
 }
 
 /// The stored monthly payment, or the computed annuity plus insurance as compute() uses it;

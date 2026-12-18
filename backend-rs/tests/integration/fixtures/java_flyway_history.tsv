@@ -167,3 +167,4 @@
 167	171	last successful sidecar sync	SQL	V171__last_successful_sidecar_sync.sql	-1118444734	t
 168	172	bricks sidecar session	SQL	V172__bricks_sidecar_session.sql	535955577	t
 169	173	cic account selection	SQL	V173__cic_account_selection.sql	962190096	t
+170	174	loan rate precision	SQL	V174__loan_rate_precision.sql	957842421	t

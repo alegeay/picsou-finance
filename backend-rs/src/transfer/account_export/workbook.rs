@@ -348,7 +348,10 @@ async fn debt_data(
         Some(id) => readable_account(conn, id, member_id).await?,
         None => None,
     };
-    let schedule = loans::compute(&debt, today);
+    let schedule = loan_account
+        .as_ref()
+        .and_then(|a| loans::for_account(a, &debt, today).ok())
+        .unwrap_or_else(|| loans::compute(&debt, today));
     Ok(DebtData {
         debt,
         loan_account,
@@ -794,7 +797,10 @@ fn write_debt_block(
     )?;
     c.field(
         labels.get(L::TotalMonthlyPayment),
-        sum(debts, |d| loans::resolve_monthly_payment(&d.debt)),
+        sum(debts, |d| match &d.loan_account {
+            Some(a) => loans::monthly_payment_for(a, &d.debt),
+            None => loans::resolve_monthly_payment(&d.debt),
+        }),
     )?;
     c.blank();
     c.header_row(&[

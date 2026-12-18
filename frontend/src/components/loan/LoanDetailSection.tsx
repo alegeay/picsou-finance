@@ -13,7 +13,7 @@ import type { Account, DebtInfo, LoanInstallment, LoanSummary } from '@/types/ap
 import { loanDuration } from './loan-duration'
 
 interface LoanDetailSectionProps {
-  account: Pick<Account, 'id' | 'debt'>
+  account: Pick<Account, 'id' | 'debt' | 'isCicLoan'>
   /** The page's clock: where "Today" stands on the schedule. */
   now: Date
 }
@@ -33,7 +33,7 @@ export function LoanDetailSection({ account, now }: LoanDetailSectionProps) {
   return (
     <>
       <LoanScheduleCard schedule={data.schedule} now={now} />
-      <LoanTermsCard summary={data.summary} debt={account.debt} />
+      <LoanTermsCard summary={data.summary} debt={account.debt} bankPrincipal={account.isCicLoan} />
     </>
   )
 }
@@ -71,9 +71,9 @@ function LoanScheduleCard({ schedule, now }: { schedule: LoanInstallment[]; now:
  * or round a 1.85 % rate to 1.9 %.
  */
 function formatRate(rate: number, locale: string): string {
-  const basisPoints = Math.round(rate * 10_000)
-  const fractionDigits = basisPoints % 10 !== 0 ? 2 : basisPoints % 100 !== 0 ? 1 : 0
-  return formatPercent(basisPoints / 100, { fractionDigits }, locale)
+  const points = Math.round(rate * 1_000_000) / 10_000
+  const fractionDigits = String(points).split('.')[1]?.length ?? 0
+  return formatPercent(points, { fractionDigits }, locale)
 }
 
 /**
@@ -83,7 +83,7 @@ function formatRate(rate: number, locale: string): string {
  * than written as zero, and the cost in all only when it adds two of them up: alone, it would be
  * the interest a second time.
  */
-function LoanTermsCard({ summary, debt }: { summary: LoanSummary; debt: DebtInfo | undefined }) {
+function LoanTermsCard({ summary, debt, bankPrincipal }: { summary: LoanSummary; debt: DebtInfo | undefined; bankPrincipal?: boolean }) {
   const { t, i18n } = useTranslation()
   const money = useMoney()
   // The account a loan is tied to is the property it bought when the member linked one, or the
@@ -97,6 +97,7 @@ function LoanTermsCard({ summary, debt }: { summary: LoanSummary; debt: DebtInfo
 
   const costs = [summary.totalInterestCost, summary.totalInsuranceCost, summary.fileFees].filter((cost) => cost > 0)
   const months = summary.totalInstallments
+  const hasCosts = !bankPrincipal || months > 0
 
   return (
     <Card padding={5}>
@@ -110,11 +111,14 @@ function LoanTermsCard({ summary, debt }: { summary: LoanSummary; debt: DebtInfo
           <MetadataListItem label={t('debt.startDate')}>{formatDate(debt.startDate, locale)}</MetadataListItem>
         )}
         {months > 0 && <MetadataListItem label={t('debt.duration')}>{loanDuration(months, t)}</MetadataListItem>}
-        <MetadataListItem label={t('debt.interest')}>{money.amount(summary.totalInterestCost)}</MetadataListItem>
+        {hasCosts && <MetadataListItem label={t('debt.interest')}>{money.amount(summary.totalInterestCost)}</MetadataListItem>}
+        {bankPrincipal && debt?.insuranceMonthly != null && (
+          <MetadataListItem label={t('debt.insuranceMonthly')}>{money.amount(summary.monthlyInsurance)}</MetadataListItem>
+        )}
         {summary.totalInsuranceCost > 0 && (
           <MetadataListItem label={t('debt.insurance')}>{money.amount(summary.totalInsuranceCost)}</MetadataListItem>
         )}
-        {summary.fileFees > 0 && (
+        {(summary.fileFees > 0 || (bankPrincipal && debt?.fileFees != null)) && (
           <MetadataListItem label={t('debt.fileFees')}>{money.amount(summary.fileFees)}</MetadataListItem>
         )}
         {costs.length > 1 && (
@@ -122,7 +126,7 @@ function LoanTermsCard({ summary, debt }: { summary: LoanSummary; debt: DebtInfo
             {money.amount(costs.reduce((sum, cost) => sum + cost, 0))}
           </MetadataListItem>
         )}
-        <MetadataListItem label={t('debt.paidSoFar')}>{money.amount(summary.totalRepaid)}</MetadataListItem>
+        {hasCosts && <MetadataListItem label={t('debt.paidSoFar')}>{money.amount(summary.totalRepaid)}</MetadataListItem>}
         {/* A name, often long: on a row of its own rather than wrapped into a narrow column. */}
         {linked && (
           <MetadataListItem

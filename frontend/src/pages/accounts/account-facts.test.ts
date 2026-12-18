@@ -132,6 +132,15 @@ describe('loanFacts', () => {
     | { label: string; value: string; detail?: string; sign?: number }
     | undefined
 
+  it('keeps known bank facts without claiming a zero payment or costs for partial terms', () => {
+    const partial = { ...loan, totalInstallments: 0, monthlyPayment: 0 }
+    const { facts } = loanFacts(partial, null, locale, t, money, true)
+    expect(facts.map(f => f.id)).toEqual(['end', 'repaid'])
+    expect(fact(facts, 'end')?.detail).toBeUndefined()
+    const known = loanFacts({ ...partial, monthlyPayment: 895 }, null, locale, t, money, true)
+    expect(fact(known.facts, 'payment')?.value).toBe(money.amount(895))
+  })
+
   it('gives the payment, the end, what the loan still costs and the capital repaid, none of them coloured', () => {
     const { facts, footnote } = loanFacts(loan, null, locale, t, money)
 

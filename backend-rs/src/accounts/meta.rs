@@ -425,7 +425,7 @@ pub async fn loan_summary(
         .await?
         .ok_or_else(|| AppError::NotFound("Debt details not set for account".to_owned()))?;
     let share = access::share_for(&mut conn, &account, auth.member_id).await?;
-    let schedule = loans::try_compute(&debt, state.clock.today())
+    let schedule = loans::for_account(&account, &debt, state.clock.today())
         .map_err(|e| AppError::BadRequest(e.to_string()))?
         .weigh(share);
     Ok(axum::Json(schedule))

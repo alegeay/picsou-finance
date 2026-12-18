@@ -128,6 +128,21 @@ describe('LoanDetailSection', () => {
     expect(chartProps.last?.marker).toBeUndefined()
   })
 
+  it('keeps the third decimal of a bank rate and shows monthly insurance without an estimated schedule', () => {
+    vi.mocked(useLoanSummary).mockReturnValue({
+      data: { summary: { ...summary, totalInstallments: 0, monthlyInsurance: 12.35, totalInsuranceCost: 0, totalInterestCost: 0 }, schedule: [] },
+    } as never)
+    render(
+      <MemoryRouter>
+        <LoanDetailSection account={{ id: 7, isCicLoan: true, debt: { ...debt, interestRate: 0.03125, insuranceMonthly: 12.35 } }} now={new Date(2026, 0, 1)} />
+      </MemoryRouter>,
+    )
+    expect(value('debt.interestRate')).toHaveTextContent('3,125 %')
+    expect(value('debt.insuranceMonthly')).toHaveTextContent('amount 12.35')
+    expect(screen.queryByText('debt.interest')).not.toBeInTheDocument()
+    expect(screen.queryByText('debt.schedule')).not.toBeInTheDocument()
+  })
+
   it('states the terms once, and none of the figures the summary above already gives', () => {
     renderSection()
 

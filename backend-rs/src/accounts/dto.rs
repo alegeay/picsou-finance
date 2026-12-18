@@ -69,6 +69,9 @@ pub struct AccountResponse {
     /// sync provenance so the frontend does not rely on the user-editable provider label.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub is_insurer_contract: bool,
+    /// Bank-reported principal takes precedence over an estimated amortisation schedule.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_cic_loan: bool,
     /// True when the member can switch this synced Enable Banking cash-ledger account to manual
     /// management (#560); omitted when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -117,6 +120,7 @@ impl AccountResponse {
             tracked_isin: a.tracked_isin.clone(),
             tracked_ticker: None,
             is_insurer_contract: crate::ledger::providers::is_insurer_contract(a),
+            is_cic_loan: crate::ledger::providers::is_cic_loan(a),
             can_take_over: a.can_be_taken_over(),
             dashboard_pinned: false,
         }
@@ -219,7 +223,7 @@ impl DebtResponse {
     pub fn from_row(d: &Debt, linked: Option<&Account>) -> Self {
         let mut r = Self::with_linked(d, linked);
         r.borrowed_amount = column(r.borrowed_amount, 8);
-        r.interest_rate = column_opt(r.interest_rate, 4);
+        r.interest_rate = column_opt(r.interest_rate, 6);
         r.monthly_payment = column_opt(r.monthly_payment, 8);
         r.insurance_monthly = column_opt(r.insurance_monthly, 8);
         r.file_fees = column_opt(r.file_fees, 8);

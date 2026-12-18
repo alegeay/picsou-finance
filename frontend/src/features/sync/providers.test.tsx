@@ -29,7 +29,7 @@ vi.mock("./api", () => ({
 
 import { ACCOUNT_VIEWS, syncKeys } from "./keys"
 
-const { useProviderInitiate, useProviderComplete, useProviderSync, useProviderClear, useProviderReconnect, useRecoverAmexHistory } =
+const { useProviderStatus, useProviderInitiate, useProviderComplete, useProviderSync, useProviderClear, useProviderReconnect, useRecoverAmexHistory } =
   await import("./hooks")
 
 const status = {
@@ -54,6 +54,18 @@ const invalidatedKeys = (spy: { mock: { calls: unknown[][] } }) =>
 describe("sidecar provider quirks", () => {
   beforeEach(() => {
     vi.clearAllMocks()
+  })
+
+  it("refreshes the loan summary and linked properties when CIC reports a new principal", async () => {
+    apis.cicApi.getStatus.mockResolvedValue(status)
+    const { client, wrapper, invalidations } = createHarness()
+    const { result } = renderHook(() => useProviderStatus("cic"), { wrapper })
+    await waitFor(() => expect(result.current.data?.syncStatus).toBe("QUEUED"))
+    act(() => {
+      client.setQueryData(syncKeys.cic(), { ...status, syncStatus: "SUCCESS", lastSyncCompletedAt: "2026-12-18T10:00:00Z" })
+    })
+    await waitFor(() => expect(invalidatedKeys(invalidations)).toContainEqual(["real-estate"]))
+    expect(invalidatedKeys(invalidations)).toContainEqual(["loan-summary"])
   })
 
   it("Amex refreshes its status after a failed sync, without writing the answer", async () => {

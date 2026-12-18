@@ -15,6 +15,19 @@ pub const HELLO_BANK: &str = "Hello bank!";
 pub const CIC: &str = "CIC";
 /// Crédit Mutuel accounts the CIC connector imports; Enable Banking names its own the same.
 pub const CREDIT_MUTUEL: &str = "Crédit Mutuel";
+pub const CIC_LOAN_PREFIX: &str = "cic_loan_";
+
+/// Only loans whose outstanding principal comes from the CIC / Crédit Mutuel overview.
+pub fn is_cic_loan(account: &Account) -> bool {
+    !account.is_manual
+        && account.account_type == AccountType::Loan
+        && matches!(account.provider.as_deref(), Some(CIC | CREDIT_MUTUEL))
+        && account
+            .external_account_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with(CIC_LOAN_PREFIX))
+}
+
 pub const CAISSE_EPARGNE: &str = "Caisse d'Epargne";
 /// The externalAccountId prefix of Caisse d'Epargne accounts.
 pub const CAISSE_EPARGNE_ID_PREFIX: &str = "ce_";

@@ -114,9 +114,7 @@ async fn loan_valuation(
 ) -> Valuation {
     let currency = account.currency.as_str();
     let ticker = account.ticker.as_deref();
-    let scheduled = debt
-        .filter(|d| loans::has_schedule(d))
-        .map(|d| loans::compute_remaining_balance(d, today));
+    let scheduled = debt.and_then(|d| loans::scheduled_balance(account, d, today));
     let invested = prices
         .to_eur(Some(account.current_balance), currency, ticker, today)
         .await;

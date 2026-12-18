@@ -341,6 +341,11 @@ export interface DebtInfo {
   fileFees: number | null
 }
 
+/** A proposal carries no account identifiers. The nominal annual rate is a ratio. */
+export type LoanTerms = Partial<Pick<DebtInfo,
+  'borrowedAmount' | 'interestRate' | 'monthlyPayment' | 'insuranceMonthly' | 'fileFees' | 'startDate' | 'endDate'
+>>
+
 /** How a bank card is debited; set by the Caisse d'Epargne sync on cards only. */
 export type CardNature = 'IMMEDIATE_DEBIT' | 'DEFERRED_DEBIT' | 'CREDIT'
 
@@ -416,6 +421,8 @@ export interface Account {
   contract?: LifeContract | null
   /** True for a synced BPCE insurer contract (Caisse d'Epargne or Banque Populaire PER / assurance-vie). */
   isInsurerContract?: boolean
+  /** Outstanding principal comes from the CIC / Crédit Mutuel overview. */
+  isCicLoan?: boolean
   /** True when the member can switch this synced Enable Banking cash-ledger account to manual (#560). */
   canTakeOver?: boolean
 }
