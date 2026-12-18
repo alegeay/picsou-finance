@@ -33,6 +33,7 @@
     "i18next": "^27.2.11",
     "i18next-browser-languagedetector": "^8.3.1",
     "input-otp": "^1.5.0",
+    "pdfjs-dist": "6.5.438",
     "radix-ui": "^1.8.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
