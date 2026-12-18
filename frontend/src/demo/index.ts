@@ -1,6 +1,7 @@
 import type { AxiosResponse, InternalAxiosRequestConfig } from 'axios'
 import type {
   Account,
+  CicSelection,
   CicSessionStatus,
   DeletedAccount,
   PeerLoanDetail,
@@ -1922,7 +1923,18 @@ const demoCicStatus: CicSessionStatus = {
   lastSyncError: null,
   canReconnect: false,
 }
+// The inactive demo session has no discovered or imported accounts.
+const demoCicSelection: CicSelection = {
+  bank: 'CIC',
+  revision: 'demo-cic',
+  needsReview: false,
+  restricted: false,
+  loansIncomplete: false,
+  accounts: [],
+}
 handlers.set(key('GET', '/cic/status'), () => demoCicStatus)
+handlers.set(key('GET', '/cic/selection'), () => demoCicSelection)
+handlers.set(key('PUT', '/cic/selection'), () => demoCicSelection)
 handlers.set(key('POST', '/cic/auth/initiate'), () => ({
   processId: null, mfaRequired: false, mfaType: null,
 }))

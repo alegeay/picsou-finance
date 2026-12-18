@@ -1,6 +1,6 @@
 import { AxiosHeaders } from 'axios'
 import { describe, expect, it } from 'vitest'
-import type { CicAuthInitResponse, CicSessionStatus } from '@/types/api'
+import type { CicAuthInitResponse, CicSelection, CicSessionStatus } from '@/types/api'
 import { createDemoAdapter } from './index'
 
 const inactiveSession = {
@@ -11,6 +11,15 @@ const inactiveSession = {
   lastSyncError: null,
   canReconnect: false,
 } satisfies CicSessionStatus
+
+const emptySelection = {
+  bank: 'CIC',
+  revision: 'demo-cic',
+  needsReview: false,
+  restricted: false,
+  loansIncomplete: false,
+  accounts: [],
+} satisfies CicSelection
 
 const noConfirmation = {
   processId: null,
@@ -23,6 +32,8 @@ describe('demo CIC session contracts', () => {
 
   it.each([
     { method: 'GET', url: '/cic/status', expected: inactiveSession },
+    { method: 'GET', url: '/cic/selection', expected: emptySelection },
+    { method: 'PUT', url: '/cic/selection', expected: emptySelection },
     { method: 'POST', url: '/cic/auth/initiate', expected: noConfirmation },
     { method: 'POST', url: '/cic/auth/reconnect', expected: noConfirmation },
     { method: 'POST', url: '/cic/auth/complete', expected: inactiveSession },
