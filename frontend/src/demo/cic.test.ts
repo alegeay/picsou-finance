@@ -36,6 +36,7 @@ describe('demo CIC session contracts', () => {
     { method: 'GET', url: '/cic/selection', expected: emptySelection },
     { method: 'PUT', url: '/cic/selection', expected: emptySelection },
     { method: 'POST', url: '/cic/loan-payment-account', expected: { paymentAccountId: null } },
+    { method: 'POST', url: '/cic/loan-terms', expected: {} },
     { method: 'POST', url: '/cic/auth/initiate', expected: noConfirmation },
     { method: 'POST', url: '/cic/auth/reconnect', expected: noConfirmation },
     { method: 'POST', url: '/cic/auth/complete', expected: inactiveSession },

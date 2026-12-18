@@ -23,6 +23,8 @@ use crate::http::json::{Errors, Json, Validate};
 use crate::http::rate_limit::policies;
 use crate::ledger::accounts;
 use crate::ledger::model::{Account, AccountType};
+use crate::ledger::providers::{CIC_LOAN_PREFIX, is_cic_loan};
+use crate::native_sidecars::cic::LoanTerms;
 use crate::native_sidecars::is_native_url;
 use serde_json::Map;
 
@@ -288,7 +290,7 @@ impl Validate for Replace {
 
 struct Current {
     session: SidecarSession,
-    can_find_payment_account: bool,
+    can_read_details: bool,
     site: Site,
     imported: Vec<Account>,
     catalog: Catalog,
@@ -313,7 +315,7 @@ impl Current {
             accounts::find_all_by_member_and_provider(&mut *conn, member, site.provider()).await?;
         let catalog = Catalog::load(state, conn, member, site, &imported).await?;
         Ok(Self {
-            can_find_payment_account: current.active
+            can_read_details: current.active
                 && !matches!(
                     current.sync_status,
                     SidecarSyncStatus::Queued | SidecarSyncStatus::Running
@@ -386,7 +388,7 @@ impl Current {
             needs_review: self.catalog.needs_review,
             restricted: self.catalog.restricted,
             loans_incomplete: self.catalog.loans_incomplete,
-            can_find_payment_account: self.can_find_payment_account,
+            can_find_payment_account: self.can_read_details,
             accounts,
         }
     }
@@ -497,31 +499,11 @@ pub(super) async fn lookup(
         .accounts
         .iter()
         .find(|a| a.id == req.loan_id && a.can_link())
-        .and_then(|a| a.external_id.strip_prefix("cic_loan_"))
+        .and_then(|a| a.external_id.strip_prefix(CIC_LOAN_PREFIX))
         .ok_or_else(invalid_link)?;
-    if !current.can_find_payment_account {
-        return Err(AppError::BadRequest("Loan lookup unavailable".into()));
-    }
-    consume(&state, &policies::SYNC, &ip, SYNC_RATE_LIMITED)?;
-    let mut body = Map::new();
-    body.insert(
-        "sessionState".into(),
-        state.crypto.decrypt(&current.session.session_state)?.into(),
-    );
-    body.insert("loanId".into(), loan.into());
-    current.site.tag(&mut body);
-    let response: NativeMatch = client(&state)
-        .post(
-            "/accounts/loan-payment",
-            &body,
-            ACCOUNTS_TIMEOUT,
-            "Could not identify the loan payment account",
-            None,
-        )
+    let (latest, response) = current
+        .read_detail::<NativeMatch>(&state, &ip, loan, "/accounts/loan-payment")
         .await?;
-    // The session could have changed during the two requests. Never expose a foreign ID.
-    let latest = Current::read(&state, &mut state.db.pool_handle(), auth.member_id, false).await?;
-    latest.check_revision(&req.revision)?;
     let payment_account_id = response.payment_account.and_then(|number| {
         let external_id = format!("{EXTERNAL_ID_PREFIX}{number}");
         latest
@@ -536,4 +518,97 @@ pub(super) async fn lookup(
 
 fn invalid_link() -> AppError {
     AppError::BadRequest("Invalid loan payment account".into())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct TermsRequest {
+    account_id: i64,
+}
+
+impl Validate for TermsRequest {
+    fn validate(&self, errors: &mut Errors) {
+        errors.min("accountId", Some(self.account_id), 1);
+    }
+}
+
+/// Preview only. Confirmation uses the ordinary member-scoped PUT on the debt.
+pub(super) async fn terms(
+    State(state): State<AppState>,
+    auth: Auth,
+    ip: ClientIp,
+    Json(req): Json<TermsRequest>,
+) -> AppResult<AxumJson<LoanTerms>> {
+    let current = Current::read(&state, &mut state.db.pool_handle(), auth.member_id, false).await?;
+    let number = current.selected_loan(req.account_id)?;
+    let (latest, terms) = current
+        .read_detail(&state, &ip, number, "/accounts/loan-terms")
+        .await?;
+    if latest.selected_loan(req.account_id)? != number {
+        return Err(AppError::status(
+            StatusCode::CONFLICT,
+            "The account list has changed",
+        ));
+    }
+    Ok(AxumJson(terms))
+}
+
+impl Current {
+    fn selected_loan(&self, id: i64) -> AppResult<&str> {
+        self.imported
+            .iter()
+            .find(|a| a.id == id && is_cic_loan(a) && a.currency == "EUR")
+            .and_then(|a| a.external_account_id.as_deref())
+            .filter(|external| self.catalog.includes(external))
+            .and_then(|external| external.strip_prefix(CIC_LOAN_PREFIX))
+            .ok_or_else(|| AppError::NotFound("Loan not found".into()))
+    }
+
+    async fn read_detail<T: serde::de::DeserializeOwned>(
+        &self,
+        state: &AppState,
+        ip: &ClientIp,
+        loan: &str,
+        path: &'static str,
+    ) -> AppResult<(Self, T)> {
+        if !self.can_read_details {
+            return Err(AppError::BadRequest("Loan lookup unavailable".into()));
+        }
+        consume(state, &policies::SYNC, ip, SYNC_RATE_LIMITED)?;
+        let mut body = Map::new();
+        body.insert(
+            "sessionState".into(),
+            state.crypto.decrypt(&self.session.session_state)?.into(),
+        );
+        body.insert("loanId".into(), loan.into());
+        self.site.tag(&mut body);
+        let response = client(state)
+            .post(
+                path,
+                &body,
+                ACCOUNTS_TIMEOUT,
+                "Could not read the loan details",
+                None,
+            )
+            .await?;
+        // Never return a result for a replaced session or a changed account selection.
+        let latest = Self::read(
+            state,
+            &mut state.db.pool_handle(),
+            self.session.member_id,
+            false,
+        )
+        .await?;
+        latest.check_revision(&self.revision())?;
+        if !latest.can_read_details
+            || latest.site != self.site
+            || latest.session.session_state != self.session.session_state
+        {
+            return Err(AppError::status(
+                StatusCode::CONFLICT,
+                "The connection has changed",
+            ));
+        }
+        Ok((latest, response))
+    }
 }

@@ -61,6 +61,7 @@ import type {
   NatixisAuthInitResponse,
   CicSessionStatus,
   CicSelection,
+  LoanTerms,
   CicAuthInitResponse,
   CicBank,
   AmexSessionStatus,
@@ -551,6 +552,10 @@ export const premiereBriqueApi = {
 
 export const cicApi = {
   ...sidecarApi<CicSessionStatus, CicAuthInitResponse>('/cic'),
+  readLoanTerms: (accountId: number) =>
+    api.post<LoanTerms>('/cic/loan-terms', { accountId }, {
+      timeout: 65_000, skipGlobalErrorRedirect: true,
+    }).then(r => r.data),
   getSelection: () =>
     api.get<CicSelection>('/cic/selection', { skipGlobalErrorRedirect: true }).then(r => r.data),
   findPaymentAccount: (choice: { revision: string, loanId: string }) =>

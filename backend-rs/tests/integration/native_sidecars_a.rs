@@ -2739,6 +2739,356 @@ async fn credit_mutuel_loan_payment_lookup_is_explicit_scoped_and_only_returns_a
     assert_eq!(requests_to(&bank).await, hits + 3);
 }
 
+#[tokio::test]
+async fn cic_loan_terms_never_revalue_an_observed_principal() {
+    let bank = cic_bank("").await;
+    let app = TestApp::builder()
+        .with_admin()
+        .env("CIC_BASE_URL", bank.uri())
+        .spawn()
+        .await;
+    let (client, _) = admin_client(&app).await;
+    let login = client
+        .post("/api/cic/auth/initiate")
+        .json(&json!({"login":"12345678","password":"secret"}))
+        .send()
+        .await;
+    assert_eq!(login.status, 200);
+    settle(&app).await;
+    let accounts = client.get("/api/accounts").send().await.json();
+    let loan = accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["type"] == "LOAN")
+        .unwrap();
+    let account = format!("/api/accounts/{}", loan["id"]);
+    // Missing interest is not a zero-rate contract, even if both dates are known.
+    let incomplete = json!({"borrowedAmount":10000,"insuranceMonthly":10.25,
+        "startDate":"2020-01-15","endDate":"2030-01-15"});
+    let saved = client
+        .put(&format!("{account}/debt"))
+        .json(&incomplete)
+        .send()
+        .await;
+    assert_eq!(saved.status, 200);
+    let partial = client
+        .get(&format!("{account}/loan-summary"))
+        .send()
+        .await
+        .json();
+    assert_eq!(partial["schedule"], json!([]));
+    assert_eq!(
+        d(&partial["summary"]["remainingBalance"].to_string()),
+        d("8500")
+    );
+    let dash = client.get("/api/dashboard").send().await.json();
+    assert!(dash["liabilities"][0].get("monthlyPayment").is_none());
+    // The session belongs to this member only.
+    app.create_member("reader", "password-1234").await;
+    let other = app.login("reader", "password-1234").await;
+    let requests = requests_to(&bank).await;
+    let foreign = other
+        .post("/api/cic/loan-terms")
+        .json(&json!({"accountId": loan["id"]}))
+        .send()
+        .await;
+    assert_eq!(foreign.status, 404);
+    assert_eq!(requests_to(&bank).await, requests);
+    let home = client.post("/api/accounts").json(&json!({
+        "name":"Maison", "type":"REAL_ESTATE", "isManual":true, "currency":"EUR", "currentBalance":200000,
+    })).send().await;
+    assert_eq!(home.status, 201, "{}", home.text());
+    let terms = json!({"borrowedAmount":10000,"interestRate":0.03125,"insuranceMonthly":10.25,
+        "monthlyPayment":107.50,"fileFees":325,"startDate":"2010-01-15","endDate":"2020-01-15",
+        "linkedAccountId":home.json()["id"]});
+    let save = client
+        .put(&format!("{account}/debt"))
+        .json(&terms)
+        .send()
+        .await;
+    assert_eq!(save.status, 200, "{}", save.text());
+    // An expired theoretical schedule must not erase a bank-reported liability.
+    for (expected, pct) in [("8500", "15"), ("8000", "20")] {
+        if expected == "8000" {
+            Mock::given(path(cic::ACCOUNTS_PATH))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_string(cic_accounts_page(
+                        &cic_loans_table().replace("8&nbsp;500,00", "8&nbsp;000,00"),
+                    )),
+                )
+                .with_priority(2)
+                .mount(&bank)
+                .await;
+            assert_eq!(client.post("/api/cic/sync").send().await.status, 202);
+            settle(&app).await;
+        }
+        let dashboard = client.get("/api/dashboard").send().await.json();
+        assert_eq!(d(&dashboard["totalLiabilities"].to_string()), d(expected));
+        assert_eq!(
+            d(&dashboard["liabilities"][0]["percentPaid"].to_string()),
+            d(pct)
+        );
+        let current = client.get(&account).send().await.json();
+        assert_eq!(current["isCicLoan"], true);
+        assert_eq!(d(&current["currentBalanceEur"].to_string()), d(expected));
+        for key in [
+            "interestRate",
+            "monthlyPayment",
+            "insuranceMonthly",
+            "fileFees",
+        ] {
+            assert_eq!(
+                d(&current["debt"][key].to_string()),
+                d(&terms[key].to_string())
+            );
+        }
+        let schedule = client
+            .get(&format!("{account}/loan-summary"))
+            .send()
+            .await
+            .json();
+        assert_eq!(
+            d(&schedule["summary"]["remainingBalance"].to_string()),
+            d(expected)
+        );
+        assert_eq!(
+            d(&schedule["summary"]["capitalRepaidPct"].to_string()),
+            d(pct)
+        );
+        assert_eq!(schedule["schedule"].as_array().unwrap().len(), 120);
+        let property = client.get("/api/real-estate/summary").send().await.json();
+        assert_eq!(d(&property["outstandingDebt"].to_string()), d(expected));
+    }
+}
+
+#[tokio::test]
+async fn credit_mutuel_loan_terms_preview_requires_a_selected_owned_loan_and_a_click() {
+    const LOOKUP: &str = "/api/cic/loan-terms";
+    const DETAILS: &str = "/fr/banque/gec9.aspx";
+    let bank = cic_bank("").await;
+    let other = cic_bank("").await;
+    // A named borrower must also be able to read their contract.
+    let loan = cic_loans_table().replace(
+        "https://www.cic.fr/fr/banque/mouvements.html?webid=0a4",
+        &format!("{DETAILS}?webid=test"),
+    );
+    Mock::given(path(cic::ACCOUNTS_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_string(cic_accounts_page(&loan)))
+        .with_priority(2)
+        .mount(&bank)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(DETAILS))
+        .and(query_param("webid", "test"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            "<html><body>{CIC_LOGOUT}<table>
+        <tr><th>Capital emprunté</th><td>12&nbsp;000,00 EUR</td></tr>
+        <tr><th>Capital restant dû</th><td>8 500,00 EUR</td></tr>
+        <tr><th>Compte de prélèvement</th><td>10000 000123456 01</td></tr>
+        <tr><th>Taux débiteur fixe</th><td>3,125 %</td></tr>
+        <tr><th>TAEG</th><td>4,2 %</td></tr>
+        <tr><th>Assurance mensuelle</th><td>9,70 €</td></tr>
+        <tr><th>Frais de dossier</th><td>180,00 EUR</td></tr></table>
+        <dl><dt>Mensualité assurance comprise</dt><dd>126,20 €</dd>
+        <dt>Date de début du prêt</dt><dd>20/03/2022</dd>
+        <dt>Date de dernière échéance</dt><dd>20/03/2032</dd></dl></body></html>"
+        )))
+        .with_priority(2)
+        .expect(1)
+        .mount(&bank)
+        .await;
+    let app = TestApp::builder()
+        .with_admin()
+        .env("CREDIT_MUTUEL_BASE_URL", bank.uri())
+        .env("CIC_BASE_URL", other.uri())
+        .spawn()
+        .await;
+    let (client, _) = admin_client(&app).await;
+    assert_eq!(
+        client
+            .post("/api/cic/auth/initiate")
+            .json(&json!({"bank":"CREDIT_MUTUEL","login":"12345678","password":"secret"}))
+            .send()
+            .await
+            .status,
+        200
+    );
+    settle(&app).await;
+    let accounts = client.get("/api/accounts").send().await.json();
+    let find_id = |kind: &str| {
+        accounts
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["type"] == kind)
+            .unwrap()["id"]
+            .clone()
+    };
+    let id = find_id("LOAN");
+    let payload = json!({"accountId": id});
+    let selection = client.get("/api/cic/selection").send().await.json();
+    let before = requests_to(&bank).await;
+    assert_eq!(
+        app.client().post(LOOKUP).json(&payload).send().await.status,
+        401
+    );
+    for (body, code) in [
+        (json!({"accountId": find_id("CHECKING")}), 404),
+        (json!({"accountId": 9999999}), 404),
+        (
+            json!({"accountId": id, "url":"https://example.invalid/"}),
+            400,
+        ),
+    ] {
+        assert_eq!(client.post(LOOKUP).json(&body).send().await.status, code);
+    }
+    assert_eq!(requests_to(&bank).await, before);
+    let response = client.post(LOOKUP).json(&payload).send().await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(
+        response.json(),
+        json!({"borrowedAmount":12000,"interestRate":0.03125,
+        "monthlyPayment":126.2,"insuranceMonthly":9.7,"fileFees":180,
+        "startDate":"2022-03-20","endDate":"2032-03-20"})
+    );
+    assert_eq!(client.get("/api/accounts").send().await.json(), accounts);
+    assert_eq!(
+        client.get("/api/cic/selection").send().await.json(),
+        selection
+    );
+    assert_eq!(
+        client
+            .put("/api/cic/selection")
+            .json(&json!({"revision":selection["revision"],"selectedIds":[]}))
+            .send()
+            .await
+            .status,
+        200
+    );
+    assert_eq!(client.post(LOOKUP).json(&payload).send().await.status, 404);
+    assert_eq!(requests_to(&bank).await, before + 2);
+    assert_eq!(requests_to(&other).await, 0);
+}
+
+#[test]
+fn cic_loan_terms_scope_an_abbreviated_rate_to_the_credit_table() {
+    let terms = cic::loan_terms(
+        "<table>
+        <tr><th><span>Montant accordé le 3/7/2020</span></th><td>12 000 EUR</td></tr>
+        <tr><th>Taux</th><td>3,125 %</td></tr>
+        <tr><th>Date de fin</th><td>02/08/2030</td></tr></table>
+        <table><tr><th>Taux</th><td>0,25 %</td></tr></table>",
+    );
+    assert_eq!(
+        serde_json::to_value(terms).unwrap(),
+        json!({
+            "borrowedAmount":12000,"interestRate":0.03125,"endDate":"2030-08-02"
+        })
+    );
+    let unrelated = cic::loan_terms(
+        "<dt>Montant accordé le 1/1/2021</dt><dd>900 EUR</dd>
+        <dt>Assurance</dt><dd>Oui</dd><dt>Taux</dt><dd>0,15 %</dd>",
+    );
+    assert_eq!(
+        serde_json::to_value(unrelated).unwrap(),
+        json!({"borrowedAmount":900})
+    );
+}
+
+#[test]
+fn cic_loan_terms_distinguish_nominal_rate_fees_and_monthly_insurance() {
+    let contract = r#"<table>
+        <tr><td>Montant initial du prêt :</td><td>125&#8239;400,10 €</td></tr>
+        <tr><th>Taux d’intér&#234;t annuel</th><td><span>3,05</span> %</td></tr>
+        <tr><td>Mensualité hors assurance</td><td>614,22 EUR</td></tr>
+        <tr><th>Assurance emprunteur</th><td>14,50 €/mois</td></tr>
+        <tr><th>Frais de dossier</th><td>0,00 EUR</td></tr>
+        <tr><th>Date de fin</th><td>28/02/2042</td></tr>
+        <tr><th>Montant de la prochaine échéance</th><td>990,00 EUR</td></tr>
+        </table><dl><dt>Date de début</dt><dd>28/02/2022</dd>
+        <dt>Taux nominal</dt><dd>3.050 %</dd></dl>"#;
+    let read = |s: &str| serde_json::to_value(cic::loan_terms(s)).unwrap();
+    assert_eq!(read("<dl><dt>Frais de dossier</dt><dd>Offerts</dd><dt>Taux d'intérêt nominal annuel fixe</dt><dd>3,0555 %</dd>
+        <dt>Montant de la mensualité (assurance incluse)</dt><dd>340,50 EUR</dd></dl>"),
+        json!({"fileFees":0,"interestRate":0.030555,"monthlyPayment":340.5}));
+    assert_eq!(read("<dl><dt>Taux nominal</dt><dd>2,4 %</dd><dt>Nature du taux</dt><dd>Révisable</dd>
+        <dt>1re cotisation mensuelle</dt><dd>25 €</dd><dt>Cotisation mensuelle maximum</dt><dd>39 €</dd></dl>"), json!({}));
+    assert_eq!(read("<dl><dt>Taux nominal</dt><dd>2,4 %</dd><dt>Taux d’intérêt nominal variable</dt><dd>2,4 %</dd>
+        <dt>Assurance mensuelle</dt><dd>25 €</dd><dt>Cotisation d’assurance dégressive</dt><dd>Oui</dd>
+        <dt>Mensualité hors assurance</dt><dd>150 €</dd><dt>Frais de dossier</dt><dd>150 €</dd></dl>"),
+        json!({"fileFees":150}));
+    assert_eq!(read("<dl><dt>Montant total du crédit</dt><dd>12 000 EUR</dd><dt>Montant de la cotisation mensuelle d’assurance</dt><dd>9,70 EUR</dd>
+        <dt>Montant des échéances mensuelles hors assurance</dt><dd>116,50 EUR</dd></dl>"),
+        json!({"borrowedAmount":12000,"insuranceMonthly":9.7,"monthlyPayment":126.2}));
+    assert_eq!(
+        read("<tr><th>Capital emprunté</th><td>12 000 EUR</td><td>15 000 EUR</td></tr>"),
+        json!({})
+    );
+    assert_eq!(
+        read(contract),
+        json!({
+        "borrowedAmount":125400.1, "interestRate":0.0305, "fileFees":0, "insuranceMonthly":14.5,
+        "monthlyPayment":628.72, "startDate":"2022-02-28", "endDate":"2042-02-28"})
+    );
+    let ambiguous = r#"<table>
+        <tr><th>Capital restant dû</th><td>100 000 EUR</td></tr>
+        <tr><th>TAEG</th><td>5,20 %</td></tr><tr><th>TAEA</th><td>0,40 %</td></tr>
+        <tr><th>Taux d'assurance</th><td>0,25 %</td></tr>
+        <tr><th>Montant de l'assurance</th><td>1 950,00 €</td></tr>
+        <tr><th>Frais de garantie</th><td>300 €</td></tr>
+        <tr><th>Taux débiteur variable</th><td>3 %</td></tr>
+        <tr><th>Montant initial</th><td>20 000,00 CHF</td></tr>
+        <tr><th>Frais de dossier</th></tr><tr><td>700 EUR</td></tr>
+        <tr><th>Mensualité hors assurance</th><td>500 €</td></tr>
+        <tr><th>Date de première échéance</th><td>01/02/2021</td></tr>
+        <tr><th>Date de fin</th><td>31/02/2041</td></tr>
+        </table><!-- <dt>Frais de dossier</dt><dd>390 EUR</dd> -->"#;
+    assert_eq!(read(ambiguous), json!({}));
+    for (label, value) in [
+        ("Frais de dossier", "34.50 €"),
+        ("Frais de dossier", "3 4 5,00 €"),
+        ("Frais de dossier", "-20,00 EUR"),
+        ("Taux nominal", "3 % à 4 %"),
+        ("Taux nominal", "101 %"),
+        ("Taux débiteur", "3,40 % variable"),
+        ("Assurance mensuelle", "12 %"),
+        ("Assurance", "210 € / an"),
+        ("Capital emprunté", "********1200 EUR"),
+        ("Mensualité", "500 €"),
+    ] {
+        assert_eq!(
+            read(&format!("<dt>{label}</dt><dd>{value}</dd>")),
+            json!({}),
+            "{label} {value}"
+        );
+    }
+    let conflict = read(&format!(
+        "{contract}<dl><dt>Taux nominal</dt><dd>3,31 %</dd>
+        <dt>Assurance mensuelle</dt><dd>18 €</dd><dt>Frais de dossier</dt><dd>12 €</dd></dl>"
+    ));
+    for key in [
+        "interestRate",
+        "monthlyPayment",
+        "insuranceMonthly",
+        "fileFees",
+    ] {
+        assert!(conflict.get(key).is_none());
+    }
+    assert!(conflict.get("borrowedAmount").is_some());
+    assert_eq!(
+        read("<dt>Taux nominal</dt><dd>0 %</dd><dt>Assurance mensuelle</dt><dd>0 €</dd>"),
+        json!({"interestRate":0,"insuranceMonthly":0})
+    );
+    assert_never_panics(
+        "cic_loan_terms",
+        &[contract.to_owned(), ambiguous.to_owned()],
+        |input| {
+            let _ = cic::loan_terms(input);
+        },
+    );
+}
+
 #[test]
 fn cic_loan_payment_requires_a_complete_unambiguous_current_account() {
     let accounts = cic::parse_accounts(&cic_accounts_page(&cic_loans_table()))

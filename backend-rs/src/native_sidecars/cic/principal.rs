@@ -20,7 +20,7 @@ static CELL_OPEN: LazyLock<Regex> =
 static HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<th\b").expect("static regex"));
 static HEAD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)<thead\b[^>]*>(.*?)</thead\s*>").expect("static regex"));
-static AMOUNT: LazyLock<Regex> = LazyLock::new(|| {
+pub(super) static AMOUNT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[+-]?\s*(?:[0-9]+|[0-9]{1,3}(?:[ .][0-9]{3})+)(?:,[0-9]{1,2})?\s*(?:EUR|€)$")
         .expect("static regex")
 });

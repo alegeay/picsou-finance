@@ -88,6 +88,7 @@ pub fn register(routes: &mut Routes) {
         .get("/api/cic/selection", selection::get)
         .put("/api/cic/selection", selection::replace)
         .post("/api/cic/loan-payment-account", selection::lookup)
+        .post("/api/cic/loan-terms", selection::terms)
         .delete("/api/cic/session", clear);
 }
 

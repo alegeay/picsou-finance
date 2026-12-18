@@ -1,4 +1,4 @@
-//! Optional, read-only lookup of the current account debited for one loan.
+//! Read-only consultation for the repayment account or the terms of a single loan.
 //! The caller supplies an existing loan ID. Only the bank supplies the detail link.
 //! Neither that link nor the debit reference is persisted or sent to the browser.
 
@@ -22,9 +22,15 @@ struct Request {
     loan_id: String,
 }
 
+pub(super) enum Detail {
+    Payer,
+    Terms,
+}
+
 pub(super) async fn lookup(
     euro: &EuroInfoClient,
     body: Value,
+    detail: Detail,
 ) -> Result<Value, NativeSidecarError> {
     let invalid = || NativeSidecarError::new(StatusCode::BAD_REQUEST, "INVALID_DATA");
     let req: Request = serde_json::from_value(body).map_err(|_| invalid())?;
@@ -42,7 +48,8 @@ pub(super) async fn lookup(
     let mut uncertain = false;
     let (accounts, _, _) = parse_listing(&overview, |loan, row| {
         if let Some(loan) = loan {
-            if loan.id == req.loan_id && loan.holder.is_none() {
+            if loan.id == req.loan_id && (matches!(detail, Detail::Terms) || loan.holder.is_none())
+            {
                 href = title_link(row);
             }
         } else {
@@ -52,7 +59,10 @@ pub(super) async fn lookup(
         }
     })
     .map_err(|_| NativeSidecarError::new(StatusCode::BAD_GATEWAY, FORMAT_CHANGED))?;
-    let no_match = json!({"paymentAccount":null});
+    let no_match = match detail {
+        Detail::Payer => json!({"paymentAccount":null}),
+        Detail::Terms => json!({}),
+    };
     if uncertain {
         return Ok(no_match);
     }
@@ -77,8 +87,12 @@ pub(super) async fn lookup(
             "UPSTREAM_UNAVAILABLE",
         ));
     }
-    let payment = payment_account(&page.text, &accounts, &req.loan_id);
-    Ok(json!({"paymentAccount":payment}))
+    Ok(match detail {
+        Detail::Payer => {
+            json!({"paymentAccount":payment_account(&page.text, &accounts, &req.loan_id)})
+        }
+        Detail::Terms => json!(super::loan_terms(&page.text)),
+    })
 }
 
 // Only account consultation pages reached via the title of the chosen loan.
@@ -125,7 +139,7 @@ fn title_link(row: &str) -> Option<String> {
     parse_attrs(&link[1]).remove("href")
 }
 
-static CELL: LazyLock<Regex> = LazyLock::new(|| {
+pub(super) static CELL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?is)</?(?:table|dl|h[1-6])\b[^>]*>|",
         r#"<(th|td|dt|dd|caption)\b((?:[^>"']|"[^"]*"|'[^']*')*)>(.*?)</(th|td|dt|dd|caption)\s*>"#

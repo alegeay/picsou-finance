@@ -332,6 +332,10 @@ export function useCicPaymentAccount() {
   return useMutation({ mutationFn: cicApi.findPaymentAccount, retry: false })
 }
 
+export function useCicLoanTerms() {
+  return useMutation({ mutationFn: cicApi.readLoanTerms, retry: false, gcTime: 0 })
+}
+
 /** Read the catalogue locally, including during a lapse in bank authentication. */
 export function useCicSelection() {
   const memberId = useProfileStore(s => s.activeMemberId)
