@@ -1,12 +1,12 @@
-//! In-process CIC and Crédit Mutuel connector for current and savings account balances.
+//! In-process CIC and Crédit Mutuel connector for current accounts, savings and outstanding loans.
 //! The two banks use the same platform on separate hosts.
 //!
 //! Endpoints:
 //! - `GET /health` -> `{"status": "ok"}`
 //! - `POST /initiate` `{login, password, sessionState?, unattended?}`
 //! - `POST /complete` `{processId, code?}`
-//! - `POST /accounts` `{sessionState}` -> `[{externalId, name, type, balanceEur, snapshotComplete}]`
-//! - `POST /accounts/listing` `{sessionState}` -> `{accounts: [...], categoriesRead: ["CHECKING"|"SAVINGS"]}`
+//! - `POST /accounts` `{sessionState}` -> `[{externalId, name, holder?, type, balanceEur, snapshotComplete}]`
+//! - `POST /accounts/listing` `{sessionState}` -> `{accounts: [...], categoriesRead: ["CHECKING"|"SAVINGS"|"LOAN"], loansIncomplete}`
 //!
 //! Every `POST` body takes an optional `bank`, `"CIC"` (the default) or `"CREDIT_MUTUEL"`: the
 //! site the request is for.
@@ -159,19 +159,23 @@ impl NativeCic {
                 .iter()
                 .map(|c| c.chars().take(60).collect())
                 .collect();
-            tracing::info!("{site}: skipped out-of-scope categories {:?}", bounded);
+            tracing::info!("{site}: skipped or incomplete categories {:?}", bounded);
         }
         if parsed.is_empty() {
             return Err(UpstreamError::new(
                 "PORTFOLIO_INCOMPLETE",
-                "No current or savings account on the page",
+                "No readable account on the page",
             )
             .into_sidecar_error());
         }
 
         let mut accounts = Vec::with_capacity(parsed.len());
         for a in parsed {
-            let external_id = format!("cic_{}", a.id);
+            let external_id = if a.account_type == "LOAN" {
+                format!("cic_loan_{}", a.id)
+            } else {
+                format!("cic_{}", a.id)
+            };
             if external_id.is_empty()
                 || external_id.chars().count() > 100
                 || a.name.is_empty()
@@ -185,6 +189,7 @@ impl NativeCic {
             accounts.push(AccountPayload {
                 external_id,
                 name: a.name,
+                holder: a.holder,
                 account_type: a.account_type,
                 balance_eur: a.balance_eur,
                 snapshot_complete: true,
@@ -194,6 +199,7 @@ impl NativeCic {
         Ok(AccountsResponse {
             accounts,
             categories_read: categories,
+            loans_incomplete: skipped.iter().any(|c| c == LOANS_CATEGORY),
         })
     }
 }
@@ -239,6 +245,8 @@ impl NativeSidecar for NativeCic {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
     pub external_id: String,
     pub name: String,
     #[serde(rename = "type")]
@@ -250,6 +258,7 @@ pub struct AccountPayload {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountsResponse {
+    pub loans_incomplete: bool,
     pub accounts: Vec<AccountPayload>,
     pub categories_read: Vec<&'static str>,
 }
@@ -273,6 +282,7 @@ impl AccountsFormatError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedAccount {
+    pub holder: Option<String>,
     pub id: String,
     pub name: String,
     pub account_type: &'static str,
@@ -300,6 +310,26 @@ static ROW_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)<tr\b[^>]*>(?P<row>.*?)</tr>").expect("static regex"));
 static TITLE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?s)class="[^"]*\bei_sdsf_title\b[^"]*"[^>]*>(?P<title>.*?)</span>"#)
+        .expect("static regex")
+});
+static HOLDER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<span\b[^>]*class="[^"]*\b(?:nowrap|ei_sdsf_titulaire)\b[^"]*"[^>]*>(?P<holder>.*?)</span>"#)
+        .expect("static regex")
+});
+static SOLDE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<td\b[^>]*class="[^"]*\bei_sdsf_solde\b[^"]*"[^>]*>(?P<cell>.*?)</td>"#)
+        .expect("static regex")
+});
+static LOAN_HEADER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<th\b[^>]*>(.*?)</th>").expect("static regex"));
+// A loan table may also include a revolving credit limit or a payment.
+// Neither represents the current debt, even in a column styled as a balance.
+static OTHER_LOAN_FIGURE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:MENSUALITES?|ECHEANCES?|DISPONIBLE[S]?|PLAFOND|RESERVE|RENOUVELABLE|ALLURE LIBRE|(?:CAPITAL|MONTANT) (?:INITIAL|EMPRUNTE|ACCORDE|AUTORISE|DU PRET))\b")
+        .expect("static regex")
+});
+static LOAN_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[+-]?\s*(?:[0-9]+|[0-9]{1,3}(?:[ .][0-9]{3})+)(?:,[0-9]{1,2})?\s*(?:EUR|€)$")
         .expect("static regex")
 });
 static NUMBER_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1012,6 +1042,9 @@ pub fn account_type(category: &str, label: &str) -> &'static str {
     if category == CHECKING_CATEGORY {
         return "CHECKING";
     }
+    if category == LOANS_CATEGORY {
+        return "LOAN";
+    }
     let upper = fold_upper(label);
     for (re, kind) in SAVINGS_TYPES.iter() {
         if re.is_match(&upper) {
@@ -1060,25 +1093,18 @@ fn category_group(category: &str) -> Option<&'static str> {
         Some("CHECKING")
     } else if category == SAVINGS_CATEGORY {
         Some("SAVINGS")
+    } else if category == LOANS_CATEGORY {
+        Some("LOAN")
     } else {
         None
     }
 }
 
+/// Report only tables validated by the listing parser, including empty ones.
 pub fn categories_read(page: &str) -> Vec<&'static str> {
-    let visible = visible_html(page);
-    let mut found = HashSet::new();
-    for cap in TABLE_RE.captures_iter(&visible) {
-        found.insert(category_of_table(&cap["body"]));
-    }
-    let mut out = Vec::new();
-    if found.contains(CHECKING_CATEGORY) {
-        out.push("CHECKING");
-    }
-    if found.contains(SAVINGS_CATEGORY) {
-        out.push("SAVINGS");
-    }
-    out
+    parse_accounts_listing(page)
+        .map(|(_, _, categories)| categories)
+        .unwrap_or_default()
 }
 
 fn unparsed_container_has_account_data(remainder: &str) -> bool {
@@ -1119,6 +1145,79 @@ pub fn parse_accounts(
 
 pub type AccountsListing = (Vec<ParsedAccount>, Vec<String>, Vec<&'static str>);
 
+// The optional holder sits between the product title and the account number.
+// Treat it only as a grouping hint. The account number is the stable identity.
+fn holder_between(fragment: &str) -> Option<String> {
+    let mut spans = HOLDER_RE.captures_iter(fragment);
+    let name = text_of(&spans.next()?["holder"]);
+    (spans.next().is_none()
+        && name.chars().count() <= 100
+        && name.chars().any(char::is_alphabetic)
+        && !name.chars().any(char::is_numeric))
+    .then_some(name)
+}
+
+fn parse_row(cells: &str, category: &str) -> Result<ParsedAccount, AccountsFormatError> {
+    let titles: Vec<_> = TITLE_RE.captures_iter(cells).collect();
+    let numbers: Vec<_> = NUMBER_RE.captures_iter(cells).collect();
+    let amounts: Vec<_> = AMOUNT_RE.captures_iter(cells).collect();
+    if titles.len() != 1 || numbers.len() != 1 || amounts.len() != 1 {
+        return Err(AccountsFormatError::new(
+            FORMAT_CHANGED,
+            "An account row has no unique title, number, or balance",
+        ));
+    }
+    let id: String = text_of(&numbers[0]["number"])
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect();
+    if id.is_empty() {
+        return Err(AccountsFormatError::new(
+            FORMAT_CHANGED,
+            "An account row has an empty number",
+        ));
+    }
+    let label = text_of(&titles[0]["title"]);
+    if label.is_empty() {
+        return Err(AccountsFormatError::new(
+            FORMAT_CHANGED,
+            "An account row has an empty title",
+        ));
+    }
+    let holder = cells
+        .get(
+            titles[0].get(0).expect("matched title").end()
+                ..numbers[0].get(0).expect("matched number").start(),
+        )
+        .and_then(holder_between);
+    let mut balance_eur = parse_amount(&amounts[0]["amount"])?;
+    if category == LOANS_CATEGORY {
+        let mut balances = SOLDE_RE
+            .captures_iter(cells)
+            .filter(|c| !text_of(&c["cell"]).is_empty());
+        if !balances
+            .next()
+            .is_some_and(|c| AMOUNT_RE.is_match(&c["cell"]))
+            || balances.next().is_some()
+            || OTHER_LOAN_FIGURE_RE.is_match(&fold_upper(&text_of(cells)))
+            || !LOAN_AMOUNT_RE.is_match(&text_of(&amounts[0]["amount"]))
+        {
+            return Err(AccountsFormatError::new(
+                FORMAT_CHANGED,
+                "Ambiguous outstanding loan balance",
+            ));
+        }
+        balance_eur = balance_eur.abs();
+    }
+    Ok(ParsedAccount {
+        id,
+        holder,
+        name: title_case(&label),
+        account_type: account_type(category, &label),
+        balance_eur,
+    })
+}
+
 pub fn parse_accounts_listing(page: &str) -> Result<AccountsListing, AccountsFormatError> {
     if !DOCUMENT_END_RE.is_match(page) {
         return Err(AccountsFormatError::new(
@@ -1151,7 +1250,7 @@ pub fn parse_accounts_listing(page: &str) -> Result<AccountsListing, AccountsFor
 
     let mut accounts: Vec<ParsedAccount> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen = HashSet::new();
     let mut found: HashSet<String> = HashSet::new();
 
     for table in tables {
@@ -1169,23 +1268,29 @@ pub fn parse_accounts_listing(page: &str) -> Result<AccountsListing, AccountsFor
             ));
         }
 
-        // Loan rows have numbers and outstanding balances. Only skip a distinct
-        // table: a missing </table> could otherwise hide the following accounts.
-        if category == LOANS_CATEGORY {
-            if UNPARSED_OPEN_RE
+        // A missing </table> could otherwise turn deposits into debt.
+        if category == LOANS_CATEGORY
+            && (UNPARSED_OPEN_RE
                 .captures_iter(body)
                 .any(|tag| tag["tag"].eq_ignore_ascii_case("table"))
-                || CAPTION_RE.find_iter(body).nth(1).is_some()
-            {
-                return Err(AccountsFormatError::new(
-                    FORMAT_CHANGED,
-                    "Ambiguous loan table on the accounts page",
-                ));
-            }
+                || CAPTION_RE.find_iter(body).nth(1).is_some())
+        {
+            return Err(AccountsFormatError::new(
+                FORMAT_CHANGED,
+                "Ambiguous loan table on the accounts page",
+            ));
+        }
+
+        if category == LOANS_CATEGORY
+            && LOAN_HEADER_RE
+                .captures_iter(body)
+                .any(|c| OTHER_LOAN_FIGURE_RE.is_match(&fold_upper(&text_of(&c[1]))))
+        {
             skipped.push(category);
             continue;
         }
 
+        let mut incomplete = false;
         for row_cap in ROW_RE.captures_iter(body) {
             let cells = &row_cap["row"];
             if !supported {
@@ -1205,47 +1310,26 @@ pub fn parse_accounts_listing(page: &str) -> Result<AccountsListing, AccountsFor
             if !has_account_data(cells, true) {
                 continue;
             }
-            let titles: Vec<_> = TITLE_RE.captures_iter(cells).collect();
-            let numbers: Vec<_> = NUMBER_RE.captures_iter(cells).collect();
-            let amounts: Vec<_> = AMOUNT_RE.captures_iter(cells).collect();
-            if titles.len() != 1 || numbers.len() != 1 || amounts.len() != 1 {
-                return Err(AccountsFormatError::new(
-                    FORMAT_CHANGED,
-                    "An account row has no unique title, number, or balance",
-                ));
-            }
-            let account_id: String = text_of(&numbers[0]["number"])
-                .chars()
-                .filter(char::is_ascii_digit)
-                .collect();
-            if account_id.is_empty() {
-                return Err(AccountsFormatError::new(
-                    FORMAT_CHANGED,
-                    "An account row has an empty number",
-                ));
-            }
-            if !seen.insert(account_id.clone()) {
+            let parsed = match parse_row(cells, &category) {
+                Ok(account) => account,
+                // Loan layouts vary. Never interpret a payment as outstanding principal
+                // or certify an incomplete loan table for account closure.
+                Err(_) if category == LOANS_CATEGORY => {
+                    incomplete = true;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            if !seen.insert((category == LOANS_CATEGORY, parsed.id.clone())) {
                 return Err(AccountsFormatError::new(
                     FORMAT_CHANGED,
                     "The same account is listed twice",
                 ));
             }
-            let label = text_of(&titles[0]["title"]);
-            if label.is_empty() {
-                return Err(AccountsFormatError::new(
-                    FORMAT_CHANGED,
-                    "An account row has an empty title",
-                ));
-            }
-            accounts.push(ParsedAccount {
-                id: account_id,
-                name: title_case(&label),
-                account_type: account_type(&category, &label),
-                balance_eur: parse_amount(&amounts[0]["amount"])?,
-            });
+            accounts.push(parsed);
         }
 
-        if !supported {
+        if !supported || incomplete {
             skipped.push(if category.is_empty() {
                 "unnamed".to_owned()
             } else {
@@ -1260,6 +1344,9 @@ pub fn parse_accounts_listing(page: &str) -> Result<AccountsListing, AccountsFor
     }
     if found.contains(SAVINGS_CATEGORY) {
         categories.push("SAVINGS");
+    }
+    if found.contains(LOANS_CATEGORY) && !skipped.iter().any(|name| name == LOANS_CATEGORY) {
+        categories.push("LOAN");
     }
     Ok((accounts, skipped, categories))
 }

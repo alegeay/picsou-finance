@@ -176,7 +176,10 @@ export function loanFacts(
   t: TFunction,
   money: MoneyFormatter,
 ): { facts: SummaryFact[]; footnote?: string } {
-  if (!summary) return { facts: [] }
+  const footnote = sharePercent != null && sharePercent < 100
+    ? t('debt.facts.coOwnedNote', { percent: formatShare(sharePercent, locale) })
+    : undefined
+  if (!summary) return { facts: [], footnote }
   const facts: SummaryFact[] = []
   // "dont 450,76 € d'intérêts": the capital part is what is left of the payment.
   const interestDetail = summary.monthlyInterest > 0
@@ -215,11 +218,7 @@ export function loanFacts(
       ? t('debt.facts.ofBorrowed', { pct: formatPercent((summary.capitalRepaid / summary.totalCapitalCost) * 100, { fractionDigits: 0 }, locale) })
       : undefined,
   })
-  const coOwned = sharePercent != null && sharePercent < 100
-  return {
-    facts,
-    footnote: coOwned ? t('debt.facts.coOwnedNote', { percent: formatShare(sharePercent, locale) }) : undefined,
-  }
+  return { facts, footnote }
 }
 
 /**

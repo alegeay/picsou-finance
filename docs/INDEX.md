@@ -154,7 +154,7 @@
 | Amundi Épargne Salariale sync | 2026-08-09 | [amundi-epargne-salariale.md](./features/amundi-epargne-salariale.md) |
 | Crédit Mutuel / CIC Épargne Salariale sync | 2026-12-15 | [cmes-epargne-salariale.md](./features/cmes-epargne-salariale.md) |
 | Natixis Interépargne sync | 2026-12-15 | [natixis-interepargne.md](./features/natixis-interepargne.md) |
-| CIC and Crédit Mutuel online-banking sync (livrets) | 2026-12-18 | [cic-banking.md](./features/cic-banking.md) |
+| CIC and Crédit Mutuel online banking and loans | 2026-12-18 | [cic-banking.md](./features/cic-banking.md) |
 | American Express France credit-card sidecar | 2026-12-14 | [amex-sidecar.md](./features/amex-sidecar.md) |
 | Trade Republic — Holdings deduplication | 2026-05-18 | [trade-republic-holding-deduplication.md](./features/trade-republic-holding-deduplication.md) |
 | ISIN → Ticker conversion | 2026-08-10 | [ISIN_TO_TICKER_CONVERSION.md](./features/ISIN_TO_TICKER_CONVERSION.md) |
@@ -206,7 +206,7 @@
 | Admin instance-status alert (sidecar health, update available) | 2026-12-17 | [admin-instance-status.md](./features/admin-instance-status.md) |
 | Admin recovery (lost-admin console reset) | 2026-11-04 | [admin-recovery.md](./features/admin-recovery.md) |
 | Frontend error display (`extractErrorMessage`) | 2026-12-14 | [frontend-error-display.md](./features/frontend-error-display.md) |
-| Loan accounts (LOAN type, amortization view) | 2026-04-26 | [loans.md](./features/loans.md) |
+| Loan accounts (LOAN type, amortization view) | 2026-12-18 | [loans.md](./features/loans.md) |
 | Peer loans (receivables between individuals) | 2026-11-05 | [peer-loans.md](./features/peer-loans.md) |
 | Real estate valuation | 2026-12-16 | [real-estate-valuation.md](./features/real-estate-valuation.md) |
 | SCPI shares | 2026-12-14 | [scpi.md](./features/scpi.md) |

@@ -1,6 +1,6 @@
 # Feature: Loan accounts (LOAN type)
 
-> Last updated: 2026-12-16
+> Last updated: 2026-12-18
 
 ## Sign convention
 
@@ -21,6 +21,12 @@ and negated only at aggregation time:
   repaired the corrupted rows and snapshots (existing users saw their net worth *drop to the
   correct value*: the data was wrong before, not after).
 
+[CIC and Crédit Mutuel](cic-banking.md) import outstanding principal as a positive
+`LOAN` balance. The overview does not provide the terms needed for a schedule, so
+the connector leaves debt metadata alone. The detail page shows the member’s share
+of the remaining balance as a positive amount and requests an amortization schedule
+only when debt details exist.
+
 ## Context
 
 `LOAN` accounts represent debts (mortgage, consumer loan, etc.). Until this feature, a LOAN
@@ -37,7 +43,7 @@ start/end dates. See ADR
 
 ## How it works
 
-A `LOAN` account is paired 1:1 with a `Debt` row that holds the loan parameters. Two endpoints
+A `LOAN` account can have one `Debt` row that holds the loan parameters. Two endpoints
 are involved:
 
 1. `PUT /api/accounts/{id}/debt` (already existed) — saves the loan parameters

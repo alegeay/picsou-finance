@@ -164,8 +164,9 @@ describe('loanFacts', () => {
     expect(footnote).toBe(`debt.facts.coOwnedNote(${formatShare(50, locale)})`)
   })
 
-  it('gives nothing without a schedule', () => {
+  it('keeps only the ownership note when the schedule is unavailable', () => {
     expect(loanFacts(undefined, null, locale, t, money)).toEqual({ facts: [] })
+    expect(loanFacts(undefined, 50, locale, t, money).footnote).toBe(`debt.facts.coOwnedNote(${formatShare(50, locale)})`)
   })
 })
 

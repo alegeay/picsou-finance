@@ -1,4 +1,4 @@
-//! CicController and CicSyncService (track T6): CIC current and savings accounts, balances only.
+//! CicController and CicSyncService (track T6): CIC deposits and loans, balances only.
 //! The typed login is stored encrypted: a sync whose session expired logs in again with it,
 //! replaying the previous session for its remembered-device cookie, and the saver can reconnect
 //! from it without typing it again.
@@ -59,6 +59,7 @@ const SUPPORTED_TYPES: &[AccountType] = &[
     AccountType::LivretJeune,
     AccountType::Pel,
     AccountType::Cel,
+    AccountType::Loan,
 ];
 const PENDING_CREDENTIALS_SECONDS: i64 = 600;
 const AUTH_RATE_LIMITED: &str =
@@ -634,9 +635,10 @@ struct AccountData {
     snapshot_complete: Option<bool>,
 }
 
-/// The accounts, and the in-scope tables the page carried (CHECKING, SAVINGS), an empty one
+/// The accounts, and the in-scope tables the page carried (CHECKING, SAVINGS, LOAN), an empty one
 /// included; None when the sidecar does not say.
 struct Listing {
+    loans_incomplete: bool,
     accounts: Vec<AccountData>,
     categories_read: Option<HashSet<String>>,
 }
@@ -672,6 +674,7 @@ async fn fetch_accounts(state: &AppState, plain_state: &str, site: Site) -> JobR
         return Ok(Listing {
             accounts,
             categories_read: None,
+            loans_incomplete: false,
         });
     }
     if !response.is_success() {
@@ -680,6 +683,10 @@ async fn fetch_accounts(state: &AppState, plain_state: &str, site: Site) -> JobR
     let value: Value = client
         .decode(FETCH_MESSAGE, &response)?
         .ok_or_else(|| client.coded(SidecarErrorCode::UpstreamUnavailable, FETCH_MESSAGE))?;
+    let loans_incomplete = value
+        .get("loansIncomplete")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let (accounts, categories_read) = match value {
         Value::Array(_) => (value, None),
         Value::Object(mut fields) => {
@@ -710,6 +717,7 @@ async fn fetch_accounts(state: &AppState, plain_state: &str, site: Site) -> JobR
         .ok_or_else(|| AppError::internal("CIC returned a null account"))?;
     Ok(Listing {
         accounts,
+        loans_incomplete,
         categories_read,
     })
 }
@@ -791,8 +799,8 @@ pub struct PreparedAccount {
 pub struct Fetched {
     accounts: Vec<PreparedAccount>,
     categories_read: Option<HashSet<String>>,
-    /// The site's name, stamped on account.provider.
-    provider: &'static str,
+    site: Site,
+    loans_incomplete: bool,
 }
 
 fn stable_external_id(raw: Option<&str>) -> Result<String, SyncError> {
@@ -852,7 +860,12 @@ fn prepare_accounts(fetched: Vec<AccountData>) -> Result<Vec<PreparedAccount>, S
             external_id,
             name: limit(account.name.as_deref(), 100, "CIC"),
             account_type,
-            balance_eur,
+            // The ledger subtracts LOAN principal when computing net worth.
+            balance_eur: if account_type == AccountType::Loan {
+                balance_eur.abs()
+            } else {
+                balance_eur
+            },
         });
     }
     Ok(prepared)
@@ -860,10 +873,26 @@ fn prepare_accounts(fetched: Vec<AccountData>) -> Result<Vec<PreparedAccount>, S
 
 /// The table an account type comes from on the page.
 fn category_of(account_type: AccountType) -> &'static str {
-    if account_type == AccountType::Checking {
-        "CHECKING"
-    } else {
-        "SAVINGS"
+    match account_type {
+        AccountType::Checking => "CHECKING",
+        AccountType::Loan => "LOAN",
+        _ => "SAVINGS",
+    }
+}
+
+impl Fetched {
+    fn read_category(&self, kind: AccountType) -> bool {
+        if kind == AccountType::Loan && self.loans_incomplete {
+            return false;
+        }
+        let category = category_of(kind);
+        match &self.categories_read {
+            Some(read) => read.contains(category),
+            None => self
+                .accounts
+                .iter()
+                .any(|a| category_of(a.account_type) == category),
+        }
     }
 }
 
@@ -890,7 +919,8 @@ impl SyncStrategy for Strategy {
         Ok(Fetched {
             accounts: prepare_accounts(listing.accounts)?,
             categories_read: listing.categories_read,
-            provider: site.provider(),
+            site,
+            loans_incomplete: listing.loans_incomplete,
         })
     }
 
@@ -909,16 +939,16 @@ impl SyncStrategy for Strategy {
         {
             return Err(AppError::NotFound("Family member not found".to_owned()).into());
         }
+        let provider = fetched.site.provider();
         let imported =
-            accounts::find_all_by_member_and_provider(&mut *conn, job.member_id, fetched.provider)
-                .await?;
+            accounts::find_all_by_member_and_provider(&mut *conn, job.member_id, provider).await?;
         let ctx = SnapshotContext {
             prices: &*state.ledger.prices,
             today: state.clock.today(),
             now: state.clock.now(),
         };
         for data in &fetched.accounts {
-            upsert_account(conn, &ctx, data, fetched.provider, job.member_id, synced_at).await?;
+            upsert_account(conn, &ctx, data, provider, job.member_id, synced_at).await?;
         }
         close_unlisted_accounts(conn, &ctx, fetched, &imported, job.member_id, synced_at).await
     }
@@ -959,7 +989,7 @@ async fn upsert_account(
             account.currency = "EUR".to_owned();
             account.is_manual = false;
             account.current_balance = data.balance_eur;
-            // A livret or a current account has one number and no cash leg.
+            // The connector imports a single balance, with no cash leg.
             account.cash_balance = None;
             account.last_synced_at = Some(synced_at);
             accounts::update(&mut *conn, &account, ctx.now).await?
@@ -979,10 +1009,10 @@ async fn upsert_account(
             draft.external_account_id = Some(data.external_id.clone());
             draft.provider = Some(provider.to_owned());
             draft.is_manual = false;
-            draft.color = if data.account_type == AccountType::Checking {
-                "#ec4899"
-            } else {
-                "#f59e0b"
+            draft.color = match data.account_type {
+                AccountType::Checking => "#ec4899",
+                AccountType::Loan => "#64748b",
+                _ => "#f59e0b",
             }
             .to_owned();
             draft.current_balance = data.balance_eur;
@@ -1011,12 +1041,6 @@ async fn close_unlisted_accounts(
         .iter()
         .map(|a| a.external_id.as_str())
         .collect();
-    let returned: HashSet<String> = fetched
-        .accounts
-        .iter()
-        .map(|a| category_of(a.account_type).to_owned())
-        .collect();
-    let categories_read = fetched.categories_read.as_ref().unwrap_or(&returned);
     for account in imported {
         let Some(external_id) = account.external_account_id.as_deref() else {
             continue;
@@ -1027,7 +1051,7 @@ async fn close_unlisted_accounts(
         {
             continue;
         }
-        if !categories_read.contains(category_of(account.account_type)) {
+        if !fetched.read_category(account.account_type) {
             tracing::info!(
                 "CIC returned no account of an imported account's category, keeping it (member={member_id}; account={})",
                 account.id

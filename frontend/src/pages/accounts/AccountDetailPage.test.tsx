@@ -487,6 +487,29 @@ describe('AccountDetailPage loan ownership editor', () => {
     hooks.useUpdateOwnership.mockReturnValue({ mutate: vi.fn(), isPending: false, isError: false })
   })
 
+  it('shows a balance-only bank loan without requesting a missing schedule', () => {
+    hooks.useAccount.mockReturnValue({
+      data: { ...LOAN_ACCOUNT, provider: 'Crédit Mutuel', currentBalance: 4250, currentBalanceEur: 4250 },
+      isLoading: false,
+    })
+    hooks.useLoanSummary.mockClear()
+    renderLoanPage()
+    expect(hooks.useLoanSummary).toHaveBeenCalledWith(7, false)
+    expect(hooks.useLoanSummary).not.toHaveBeenCalledWith(7)
+    expect(screen.getByText('accounts.stillOwed')).toBeInTheDocument()
+    expect(screen.getByText(/4[\s\u202f\u00a0,.]250/)).not.toHaveTextContent(/[-−]/)
+  })
+
+  it('applies the member share before displaying outstanding principal without a schedule', () => {
+    hooks.useAccount.mockReturnValue({
+      data: { ...LOAN_ACCOUNT, sharePercent: 50, currentBalance: 4250, currentBalanceEur: 4250 },
+      isLoading: false,
+    })
+    renderLoanPage()
+    expect(screen.getByText(/2[\s\u202f\u00a0,.]125/)).not.toHaveTextContent(/[-−]/)
+    expect(screen.getByText('debt.facts.coOwnedNote')).toBeInTheDocument()
+  })
+
   it('still renders the editor for an owner when the debt details fail', () => {
     renderLoanPage()
 

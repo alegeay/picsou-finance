@@ -62,6 +62,7 @@ import { accountTypeLabelKey, CASH_ACCOUNT_TYPES, HOLDING_ACCOUNT_TYPES, INVESTM
 import type { AccountRequest, HoldingResponse, Transaction } from '@/types/api'
 import { AccountsSummaryCard, type SummaryFact } from './AccountsSummaryCard'
 import { accountTemplate, drawsBalanceCurve, monthFlows } from './account-template'
+import { memberBalance } from './account-list'
 import { cardFacts, investmentFacts, loanFacts, monthFlowFacts, nativeBalanceFact, peerLoanFacts, propertyFacts } from './account-facts'
 
 /**
@@ -120,7 +121,8 @@ export function AccountDetailPage() {
   // them, the section under it the curve and the terms, from the same query.
   const { data: loan, isLoading: isLoanLoading } = useLoanSummary(
     accountId,
-    account ? accountTemplate(account.type) === 'loan' : false,
+    // A bank can report the outstanding balance without the terms needed for a schedule.
+    !!account?.debt && accountTemplate(account.type) === 'loan',
   )
   // A loan to a relative the same way: its summary and its section read one query.
   const peerLoanTemplate = account ? accountTemplate(account.type) === 'peerLoan' : false
@@ -365,7 +367,7 @@ export function AccountDetailPage() {
       const { facts, footnote } = loanFacts(loan?.summary, account.sharePercent, locale, t, money)
       return {
         label: t('accounts.stillOwed'),
-        value: loan?.summary.remainingBalance ?? -displayBalance,
+        value: loan?.summary.remainingBalance ?? Math.abs(memberBalance(account)),
         facts: [...facts, ...native],
         footnote,
         // The schedule below is the page's curve: the balance's own would draw the same descent.
@@ -553,7 +555,7 @@ export function AccountDetailPage() {
       ) : null}
 
       {/* Loan detail */}
-      {isLoan && account && <LoanDetailSection account={account} now={now} />}
+      {isLoan && account?.debt && <LoanDetailSection account={account} now={now} />}
       {/* A mortgage split is independent from the property's and from the debt details:
           the editor lives outside the summary's loading and error branches so the split
           stays editable with or without debt details, for owners and co-owners

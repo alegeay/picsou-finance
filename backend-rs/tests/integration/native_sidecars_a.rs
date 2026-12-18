@@ -1869,7 +1869,7 @@ fn cic_accounts_parser_matches_python_security_and_edge_cases() {
 }
 
 #[test]
-fn cic_skips_only_a_separate_credits_table_without_certifying_savings() {
+fn cic_reads_loans_only_from_a_separate_credits_table_without_certifying_savings() {
     let checking = cic_accounts_table(
         "Comptes courants",
         &cic_account_row(0, "COMPTE COURANT", "10000 000123456 01", "+1,00 EUR"),
@@ -1882,15 +1882,47 @@ fn cic_skips_only_a_separate_credits_table_without_certifying_savings() {
     for label in ["Crédits", "CR&#201;DITS"] {
         let (accounts, skipped, categories) =
             listing(&loans.replace("Cr&#233;dits", label)).unwrap();
-        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts.len(), 2);
         assert_eq!(accounts[0].account_type, "CHECKING");
-        assert_eq!(skipped, ["crédits"]);
-        assert_eq!(categories, ["CHECKING"]);
+        assert_eq!(accounts[1].account_type, "LOAN");
+        assert_eq!(accounts[1].balance_eur, d("8500.00"));
+        assert!(skipped.is_empty());
+        assert_eq!(categories, ["CHECKING", "LOAN"]);
     }
 
     for label in ["Crédits et livrets", "Crédit", ""] {
         let err = listing(&loans.replace("Cr&#233;dits", label)).unwrap_err();
         assert_eq!(err.code, cic::FORMAT_CHANGED);
+    }
+
+    for ambiguous in [
+        loans.replace("ei_sdsf_montant", "unknown"),
+        loans.replace("ei_sdsf_solde", "monthly_payment"),
+        loans.replace("EUR", "USD"),
+        loans.replace("-8&nbsp;500,00 EUR", "80.00 EUR"),
+        loans.replace("PRÊT IMMOBILIER", "CRÉDIT RENOUVELABLE DISPONIBLE"),
+        loans.replace("PRÊT IMMOBILIER", "Mensualité du prêt"),
+        loans.replace(
+            r#"<span class="ei_sdsf_montant"#,
+            r#"Montant initial <span class="ei_sdsf_montant"#,
+        ),
+        loans.replace(
+            "<tbody>",
+            "<thead><tr><th>Mensualité</th></tr></thead><tbody>",
+        ),
+        loans.replace(
+            "</tr>",
+            r#"<td><span class="ei_sdsf_montant">205,00 EUR</span></td></tr>"#,
+        ),
+    ] {
+        let (accounts, skipped, categories) = listing(&ambiguous).unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(skipped, ["crédits"]);
+        assert_eq!(
+            cic::categories_read(&format!("<html><body>{checking}{ambiguous}</body></html>")),
+            ["CHECKING"]
+        );
+        assert_eq!(categories, ["CHECKING"]);
     }
 
     let ambiguous = loans.replace("<tbody>", "<caption>Comptes courants</caption><tbody>");
@@ -2096,8 +2128,13 @@ async fn cic_mobile_confirmation_authority_notice_poll_errors_and_remembered_dev
         )
         .await
         .unwrap();
-    assert_eq!(listing["accounts"].as_array().unwrap().len(), 4);
-    assert_eq!(listing["categoriesRead"], json!(["CHECKING", "SAVINGS"]));
+    assert_eq!(listing["accounts"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        listing["categoriesRead"],
+        json!(["CHECKING", "SAVINGS", "LOAN"])
+    );
+    assert_eq!(listing["accounts"][1]["type"], "LOAN");
+    assert_eq!(listing["accounts"][1]["holder"], "M JOHN DOE");
 
     // Remembered device (replaying ALL cookies) spares MFA
     let relogin = cic_sidecar
@@ -2197,6 +2234,11 @@ async fn cic_runs_natively_by_default_through_test_app() {
             ),
             ("cic_1000000012345603".into(), "LDDS".into(), d("800.00")),
             ("cic_1000000012345604".into(), "PEL".into(), d("3100.50")),
+            (
+                "cic_loan_1000000012345605".into(),
+                "LOAN".into(),
+                d("8500.00")
+            ),
         ]
     );
 }
@@ -2309,8 +2351,13 @@ async fn a_credit_mutuel_login_and_its_accounts_only_reach_the_credit_mutuel_hos
         .await
         .unwrap();
 
-    assert_eq!(listing["accounts"].as_array().unwrap().len(), 4);
+    assert_eq!(listing["accounts"].as_array().unwrap().len(), 5);
     assert_eq!(listing["accounts"][0]["externalId"], "cic_1000000012345601");
+    assert_eq!(listing["accounts"][0]["holder"], "M JOHN DOE");
+    assert_eq!(
+        listing["accounts"][1]["externalId"],
+        "cic_loan_1000000012345605"
+    );
     assert!(requests_to(&credit_mutuel).await > 0);
     assert_eq!(requests_to(&cic_site).await, 0);
 }
@@ -2409,7 +2456,7 @@ async fn credit_mutuel_runs_natively_by_default_through_test_app() {
     .fetch_all(&app.state.db)
     .await
     .unwrap();
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 5);
     assert!(rows.iter().all(|(_, provider)| provider == "Crédit Mutuel"));
     assert_eq!(requests_to(&cic_site).await, 0);
 }

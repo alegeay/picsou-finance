@@ -101,6 +101,7 @@ export function AccountsSummaryCard({
   const first = points && points.length >= 2 ? points[0].total : null
   const delta = first != null ? value - first : null
   const deltaShare = first ? (value - first) / Math.abs(first) : null
+  const note = footnote && <Text type="supporting" color="secondary">{footnote}</Text>
 
   return (
     <Card padding={5}>
@@ -109,6 +110,7 @@ export function AccountsSummaryCard({
           <div className="flex min-w-0 flex-col gap-1.5">
             <Text type="label" color="secondary">{label}</Text>
             <Text type="display-1" weight="semibold" hasTabularNumbers>{money.amount(value)}</Text>
+            {facts.length === 0 && note}
             {delta != null && (
               <PeriodChange
                 delta={delta}
@@ -187,11 +189,7 @@ export function AccountsSummaryCard({
                 </div>
               ))}
             </dl>
-            {footnote && (
-              <p className="mt-3">
-                <Text type="supporting" color="secondary">{footnote}</Text>
-              </p>
-            )}
+            {note && <p className="mt-3">{note}</p>}
           </div>
         )}
       </div>

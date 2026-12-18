@@ -1,4 +1,4 @@
-# Feature: CIC and Crédit Mutuel online-banking sync (livrets)
+# Feature: CIC and Crédit Mutuel online banking and loans
 
 > Last updated: 2026-12-18
 
@@ -6,7 +6,7 @@
 
 Enable Banking can return a CIC current account while missing savings accounts such as a
 Livret A, LDDS or PEL. Picsou reads current and savings balances directly from the CIC or
-Crédit Mutuel customer site. This connector imports balances only.
+Crédit Mutuel customer site. It also reads outstanding loan principal. It imports balances only.
 
 ## Deployment and upgrades
 
@@ -37,10 +37,14 @@ confirmation. Employee savings (`cmes-auth`) has a separate session and still us
   "Livrets et comptes d'épargne" rows are typed from their label (Livret A, LDDS, LEP, Livret Jeune,
   PEL, CEL, else `SAVINGS`). Product labels ignore accents and typographic apostrophes. Category
   names accept straight and typographic apostrophes.
-  The native connector also recognizes the exact category "Crédits" after HTML decoding
-  and case normalization. It skips loans even when their rows show numbers and outstanding
-  balances. They never enter `categoriesRead`. A nested table, a second caption or account
-  data outside a complete row makes this table ambiguous and fails the whole page.
+  The native connector recognizes the exact category "Crédits" after HTML decoding
+  and case normalization. It requires a unique title, number and euro amount in a
+  populated `ei_sdsf_solde` cell. Payments, limits, available credit and ambiguous
+  amounts are skipped. A skipped row sets `loansIncomplete` and withholds `LOAN`
+  from `categoriesRead` so a missing loan keeps its previous balance. A nested table,
+  a second caption or account data outside a complete row fails the whole page.
+  A single unambiguous `nowrap` or `ei_sdsf_titulaire` span between the product
+  and the number supplies the optional holder. It is a display hint.
   Other categories are skipped only when their rows contain no account-number markers
   or balance data. A product title alone, such as "Vos contrats et nos offres", can be a
   contract or offer link without a balance, including when accompanied by an empty `ei_sdsf_solde` cell.
@@ -111,27 +115,30 @@ confirmation. Employee savings (`cmes-auth`) has a separate session and still us
   every recognized contract table must have a closing tag, even an empty one. Account data
   outside a complete row within a contract table also fails with `UPSTREAM_FORMAT_CHANGED`.
   Cuts between tables, inside table openings, or within account rows cannot certify a partial
-  snapshot. Supported categories require exactly one title, number, and readable euro balance
+  snapshot. Current and savings accounts require exactly one title, number, and readable euro balance
   per account row, including when only a title remains. A missing row end cannot merge two accounts
   into one. Header and action rows without account or balance markers
   are skipped. A complete checking-only page remains valid.
-  `/accounts/listing` returns the accounts and `categoriesRead` (`CHECKING` / `SAVINGS`),
+  `/accounts/listing` returns the accounts and `categoriesRead` (`CHECKING` / `SAVINGS` / `LOAN`),
   distinguishing a present empty table from a missing category. This evidence is returned only
   after parsing succeeds. Both account endpoints collect categories during account validation,
   preprocessing the full page once instead of parsing it again for category discovery.
   `/accounts` keeps its existing bare-list response for older backends.
-  External id `cic_<account number digits>`.
+  Deposits retain `cic_<account number digits>`. Loans use `cic_loan_<account number digits>`
+  to avoid collisions. Their [outstanding balance](loans.md) is stored positive and deducted
+  once from net worth. No rate, payment, dates or amortization schedule are inferred.
 - **Backend** (`backend-rs/src/connectors/cic/mod.rs`) serves `/api/cic/*`, stores
   encrypted credentials and imports balance snapshots under the daily source `cic`.
   Migration V121 created `cic_session` and V142 folded it into `sidecar_session`.
   `/auth/initiate` and `/auth/reconnect` share 5 password checks per IP per 15 min; `/auth/complete`
   has its own 10, so retyped SMS codes do not use them up. An account a complete fetch no longer
   lists is closed at zero (balance 0, zero snapshot), not soft-deleted, so it can come back; only
-  when the table of its category (current or savings) was read. `/accounts/listing` answers
-  `{accounts, categoriesRead}`, `categoriesRead` naming the in-scope tables the page carried, an
+  when its table (current, savings or loan) was completely read.
+  `/accounts/listing` answers `{accounts, categoriesRead, loansIncomplete}`.
+  `categoriesRead` names the in-scope tables that the connector could fully read, an
   empty one included: closing the last livret leaves an empty savings table and closes the account,
   while a table missing from the page leaves its accounts as they were. Page validation completes
-  before `/accounts/listing` reports any accounts or categories. An incomplete or malformed page
+  before `/accounts/listing` reports any accounts or categories. A structurally incomplete page
   returns `UPSTREAM_FORMAT_CHANGED` without a partial listing. `/accounts` still serves
   the bare list for backends that predate it, and the adapter falls back to that list when an older
   sidecar answers 404 on `/accounts/listing`; without the tables, a category counts as read when
