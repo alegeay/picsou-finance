@@ -1938,6 +1938,187 @@ fn cic_reads_loans_only_from_a_separate_credits_table_without_certifying_savings
     );
 }
 
+fn cic_credit_with_header(heading: &str) -> String {
+    cic_loans_table().replace(
+        "<tbody>",
+        &format!("<thead><tr>{heading}</tr></thead><tbody>"),
+    )
+}
+
+#[test]
+fn cic_loan_rejects_unknown_financing_columns_and_conflicting_labels() {
+    let bad = "Montant financé";
+    for table in [
+        cic_credit_with_header("<th>Montant financé</th>"),
+        cic_credit_with_header("<th>Montant débloqué</th>"),
+        cic_credit_with_header("<th>Montant du crédit</th>"),
+        cic_credit_with_header("<th>Autre montant</th>"),
+        cic_credit_with_header("<th>Capital restant dû</th><th>Capital initial</th>"),
+        cic_credit_with_header("<th>Prêt</th><th>Capital restant dû</th><th>Montant financé</th>"),
+        cic_credit_with_header("<th>Prêt</th><th>Solde</th><th>Capital restant dû</th>"),
+        cic_credit_with_header("<th>Capital restant dû à la souscription</th>"),
+        cic_credit_with_header("<th rowspan='2'>Prêt</th><th>N°</th><th>Capital restant dû</th>"),
+        cic_loans_table().replace("<tbody>", "<th>Montant financé</th><tbody>"),
+        cic_credit_with_header("<th>Prêt</th><th>N°</th><th>Capital restant dû</th>").replace(
+            "d nowrap \"",
+            "d nowrap \" data-label=\"Capital restant dû\"",
+        ),
+        cic_loans_table().replace(
+            r#"<span class="ei_sdsf_montant"#,
+            &format!(r#"{bad} <span class="ei_sdsf_montant"#),
+        ),
+        cic_loans_table().replace(r#"<td class="d nowrap "></td>"#, &format!("<td>{bad}</td>")),
+        cic_loans_table().replace(
+            "ei_sdsf_solde\"",
+            "ei_sdsf_solde\" data-label=\"Montant financé\"",
+        ),
+        cic_loans_table().replace("000123456", "****23456"),
+    ] {
+        let (accounts, skipped, categories) =
+            cic::parse_accounts_listing(&cic_accounts_page(&table)).unwrap();
+        assert_eq!(accounts.len(), 4, "{table}");
+        assert_eq!(skipped, ["crédits", "autres contrats liés"], "{table}");
+        assert_eq!(categories, ["CHECKING", "SAVINGS"]);
+    }
+}
+
+#[test]
+fn cic_loan_uses_only_the_identified_outstanding_amount_in_a_multi_column_row() {
+    let payment =
+        r#"<td class="ei_sdsf_solde"><span class="ei_sdsf_montant">230,43 EUR</span></td>"#;
+    let original =
+        r#"<td class="ei_sdsf_solde"><span class="ei_sdsf_montant">20 000,00 EUR</span></td>"#;
+    let other = r#"<td class="d nowrap "></td>"#;
+    for label in [
+        "Capital restant d&#251;",
+        "Capital restant à rembourser",
+        "CRD",
+        "Solde restant dû (EUR)",
+    ] {
+        let table = cic_credit_with_header(&format!(
+            "<th>Prêt</th><th>Montant financé</th><th>{label}</th><th>Mensualité</th>"
+        ))
+        .replace(other, original);
+        let table = table.replace("\n</tr>", &format!("{payment}</tr>"));
+        let (accounts, skipped, categories) =
+            cic::parse_accounts_listing(&cic_accounts_page(&table)).unwrap();
+        assert_eq!(skipped, ["autres contrats liés"], "{label}");
+        let loan = accounts.iter().find(|a| a.account_type == "LOAN").unwrap();
+        assert_eq!(loan.balance_eur, d("8500"));
+        assert!(categories.contains(&"LOAN"));
+        let swapped = cic_credit_with_header(&format!(
+            "<th>Prêt</th><th>{label}</th><th>Montant financé</th>"
+        ))
+        .replace(other, payment);
+        let (accounts, _, _) = cic::parse_accounts_listing(&cic_accounts_page(&swapped)).unwrap();
+        assert_eq!(
+            accounts
+                .iter()
+                .find(|a| a.account_type == "LOAN")
+                .unwrap()
+                .balance_eur,
+            d("230.43")
+        );
+    }
+    let table = cic_credit_with_header(
+        "<th colspan=\"2\">Prêt</th><th class=\"ei_sdsf_solde\">Capital restant dû</th>",
+    );
+    let page = cic_accounts_page(&table);
+    let (accounts, skipped, _) = cic::parse_accounts_listing(&page).unwrap();
+    assert_eq!(skipped, ["autres contrats liés"]);
+    assert_eq!(accounts.len(), 5);
+    assert_never_panics(
+        "cic_loan_columns",
+        &[format!("<html>{table}</html>")],
+        |mangled| {
+            let _ = cic::parse_accounts_listing(mangled);
+        },
+    );
+}
+
+#[test]
+fn cic_loan_identifies_a_mobile_principal_and_rejects_an_unlabelled_second_value() {
+    let empty = r#"<td class="d nowrap "></td>"#;
+    let responsive = cic_loans_table()
+        .replace("ei_sdsf_solde\"", "ei_sdsf_solde\" data-label=\"Capital restant dû\"")
+        .replace("-8&nbsp;500,00 EUR", "&#8722;8&#8239;500,00 &euro;")
+        .replace(empty, r#"<td data-label="Montant débloqué"><span class="ei_sdsf_montant">18 000,00 EUR</span></td>"#);
+    let (accounts, skipped, _) =
+        cic::parse_accounts_listing(&cic_accounts_page(&responsive)).unwrap();
+    assert_eq!(skipped, ["autres contrats liés"]);
+    assert_eq!(
+        accounts
+            .iter()
+            .find(|a| a.account_type == "LOAN")
+            .unwrap()
+            .balance_eur,
+        d("8500")
+    );
+    for table in [
+        responsive.replace("Montant débloqué", "Capital restant dû"),
+        responsive.replace("Capital restant dû", "Capital initial"),
+        cic_loans_table().replace(empty, "<td>Autre montant</td>"),
+        cic_loans_table().replace(empty, "<td>350,00 EUR</td>"),
+    ] {
+        let (accounts, skipped, _) =
+            cic::parse_accounts_listing(&cic_accounts_page(&table)).unwrap();
+        assert_eq!(skipped, ["crédits", "autres contrats liés"]);
+        assert_eq!(accounts.len(), 4);
+    }
+}
+
+#[tokio::test]
+async fn cic_loan_retains_confirmed_principal_until_the_column_is_reliable_again() {
+    let bank = cic_bank("").await;
+    let app = TestApp::builder()
+        .with_admin()
+        .env("CIC_BASE_URL", bank.uri())
+        .spawn()
+        .await;
+    let (client, _) = admin_client(&app).await;
+    for (i, (heading, amount, expected, partial)) in [
+        ("Capital restant dû", "8 000,00", "8000", false),
+        ("Montant financé", "20 000,00", "8000", true),
+        ("Montant débloqué", "20 000,00", "8000", true),
+        ("Montant du crédit", "20 000,00", "8000", true),
+        ("Capital restant dû", "7 950,00", "7950", false),
+        ("Capital restant dû", "0,00", "0", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let table = cic_credit_with_header(&format!("<th>{heading}</th>"))
+            .replace("-8&nbsp;500,00", amount);
+        Mock::given(path(cic::ACCOUNTS_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_string(cic_accounts_page(&table)))
+            .with_priority(2)
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&bank)
+            .await;
+        if i == 0 {
+            let login = client
+                .post("/api/cic/auth/initiate")
+                .json(&json!({"login":"12345678","password":"secret"}))
+                .send()
+                .await;
+            assert_eq!(login.status, 200);
+        } else {
+            assert_eq!(client.post("/api/cic/sync").send().await.status, 202);
+        }
+        settle(&app).await;
+        let dashboard = client.get("/api/dashboard").send().await.json();
+        assert_eq!(
+            d(&dashboard["totalLiabilities"].to_string()),
+            d(expected),
+            "{heading}"
+        );
+        let choices = client.get("/api/cic/selection").send().await.json();
+        assert_eq!(choices["loansIncomplete"], partial, "{heading}");
+        assert_eq!(choices["accounts"].as_array().unwrap().len(), 5);
+    }
+}
+
 #[test]
 fn cic_only_reports_savings_as_read_after_parsing_a_complete_table() {
     let checking = cic_accounts_table(

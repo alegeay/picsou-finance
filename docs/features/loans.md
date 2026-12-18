@@ -22,7 +22,10 @@ and negated only at aggregation time:
   correct value*: the data was wrong before, not after).
 
 [CIC and Crédit Mutuel](cic-banking.md) import outstanding principal as a positive
-`LOAN` balance. The overview does not provide the terms needed for a schedule, so
+`LOAN` balance. If the overview also lists a monthly payment or original amount,
+the connector uses only a clearly identified outstanding balance. An ambiguous
+amount leaves the previous balance in place and raises a warning in the sync panel.
+The overview does not provide the terms needed for a schedule, so
 the connector leaves debt metadata alone. The detail page shows the member’s share
 of the remaining balance as a positive amount and requests an amortization schedule
 only when debt details exist.

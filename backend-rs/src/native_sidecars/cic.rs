@@ -31,6 +31,7 @@ use super::euro_info::{
 };
 use super::{NativeSidecar, NativeSidecarError};
 
+mod principal;
 mod repayment;
 pub use repayment::payment_account;
 
@@ -323,22 +324,6 @@ static TITLE_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static HOLDER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?is)<span\b[^>]*class="[^"]*\b(?:nowrap|ei_sdsf_titulaire)\b[^"]*"[^>]*>(?P<holder>.*?)</span>"#)
-        .expect("static regex")
-});
-static SOLDE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?is)<td\b[^>]*class="[^"]*\bei_sdsf_solde\b[^"]*"[^>]*>(?P<cell>.*?)</td>"#)
-        .expect("static regex")
-});
-static LOAN_HEADER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?is)<th\b[^>]*>(.*?)</th>").expect("static regex"));
-// A loan table may also include a revolving credit limit or a payment.
-// Neither represents the current debt, even in a column styled as a balance.
-static OTHER_LOAN_FIGURE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:MENSUALITES?|ECHEANCES?|DISPONIBLE[S]?|PLAFOND|RESERVE|RENOUVELABLE|ALLURE LIBRE|(?:CAPITAL|MONTANT) (?:INITIAL|EMPRUNTE|ACCORDE|AUTORISE|DU PRET))\b")
-        .expect("static regex")
-});
-static LOAN_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[+-]?\s*(?:[0-9]+|[0-9]{1,3}(?:[ .][0-9]{3})+)(?:,[0-9]{1,2})?\s*(?:EUR|€)$")
         .expect("static regex")
 });
 static NUMBER_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1166,20 +1151,30 @@ fn holder_between(fragment: &str) -> Option<String> {
     .then_some(name)
 }
 
-fn parse_row(cells: &str, category: &str) -> Result<ParsedAccount, AccountsFormatError> {
+fn parse_row(
+    cells: &str,
+    category: &str,
+    principal: Option<principal::Layout>,
+) -> Result<ParsedAccount, AccountsFormatError> {
     let titles: Vec<_> = TITLE_RE.captures_iter(cells).collect();
     let numbers: Vec<_> = NUMBER_RE.captures_iter(cells).collect();
-    let amounts: Vec<_> = AMOUNT_RE.captures_iter(cells).collect();
-    if titles.len() != 1 || numbers.len() != 1 || amounts.len() != 1 {
-        return Err(AccountsFormatError::new(
+    let invalid = || {
+        AccountsFormatError::new(
             FORMAT_CHANGED,
             "An account row has no unique title, number, or balance",
-        ));
+        )
+    };
+    if titles.len() != 1 || numbers.len() != 1 {
+        return Err(invalid());
     }
-    let id: String = text_of(&numbers[0]["number"])
-        .chars()
-        .filter(char::is_ascii_digit)
-        .collect();
+    let id = if principal.is_some() {
+        principal::number(cells).ok_or_else(invalid)?
+    } else {
+        text_of(&numbers[0]["number"])
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect()
+    };
     if id.is_empty() {
         return Err(AccountsFormatError::new(
             FORMAT_CHANGED,
@@ -1199,25 +1194,16 @@ fn parse_row(cells: &str, category: &str) -> Result<ParsedAccount, AccountsForma
                 ..numbers[0].get(0).expect("matched number").start(),
         )
         .and_then(holder_between);
-    let mut balance_eur = parse_amount(&amounts[0]["amount"])?;
-    if category == LOANS_CATEGORY {
-        let mut balances = SOLDE_RE
-            .captures_iter(cells)
-            .filter(|c| !text_of(&c["cell"]).is_empty());
-        if !balances
-            .next()
-            .is_some_and(|c| AMOUNT_RE.is_match(&c["cell"]))
-            || balances.next().is_some()
-            || OTHER_LOAN_FIGURE_RE.is_match(&fold_upper(&text_of(cells)))
-            || !LOAN_AMOUNT_RE.is_match(&text_of(&amounts[0]["amount"]))
-        {
-            return Err(AccountsFormatError::new(
-                FORMAT_CHANGED,
-                "Ambiguous outstanding loan balance",
-            ));
+    let balance_eur = if let Some(layout) = principal {
+        layout.amount(cells, &label).ok_or_else(invalid)?
+    } else {
+        let mut amounts = AMOUNT_RE.captures_iter(cells);
+        let value = amounts.next().ok_or_else(invalid)?;
+        if amounts.next().is_some() {
+            return Err(invalid());
         }
-        balance_eur = balance_eur.abs();
-    }
+        parse_amount(&value["amount"])?
+    };
     Ok(ParsedAccount {
         id,
         holder,
@@ -1298,16 +1284,9 @@ fn parse_listing(
             ));
         }
 
-        if category == LOANS_CATEGORY
-            && LOAN_HEADER_RE
-                .captures_iter(body)
-                .any(|c| OTHER_LOAN_FIGURE_RE.is_match(&fold_upper(&text_of(&c[1]))))
-        {
-            skipped.push(category);
-            continue;
-        }
-
-        let mut incomplete = false;
+        let principal =
+            (category == LOANS_CATEGORY).then(|| principal::Layout::read(body, &outside_rows));
+        let mut incomplete = matches!(principal, Some(principal::Layout::Ambiguous));
         for row_cap in ROW_RE.captures_iter(body) {
             let cells = &row_cap["row"];
             if !supported {
@@ -1324,10 +1303,12 @@ fn parse_listing(
                 }
                 continue;
             }
-            if !has_account_data(cells, true) {
+            if !has_account_data(cells, true)
+                || (principal.is_some() && principal::labelled_header(cells))
+            {
                 continue;
             }
-            let parsed = match parse_row(cells, &category) {
+            let parsed = match parse_row(cells, &category, principal) {
                 Ok(account) => account,
                 // Loan layouts vary. Never interpret a payment as outstanding principal
                 // or certify an incomplete loan table for account closure.

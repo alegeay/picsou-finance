@@ -107,9 +107,15 @@ confirmation. Employee savings (`cmes-auth`) has a separate session and still us
   PEL, CEL, else `SAVINGS`). Product labels ignore accents and typographic apostrophes. Category
   names accept straight and typographic apostrophes.
   The native connector recognizes the exact category "Crédits" after HTML decoding
-  and case normalization. It requires a unique title, number and euro amount in a
-  populated `ei_sdsf_solde` cell. Payments, limits, available credit and ambiguous
-  amounts are skipped. A skipped row sets `loansIncomplete` and withholds `LOAN`
+  and case normalization. It requires one product title and one readable loan number.
+  When several amounts appear, the reader matches the outstanding principal heading
+  (for example `Capital restant dû` or `CRD`) to the corresponding euro amount.
+  The row and heading must align. On narrow layouts a cell's own label can identify
+  the amount. Unknown, contradictory or repeated balance headings are ambiguous.
+  An unlabelled overview must have a single marked euro amount in an unambiguous
+  `ei_sdsf_solde` cell. Payments, initial and disbursed amounts,
+  limits and available credit cannot substitute for the remaining debt.
+  A skipped row sets `loansIncomplete` and withholds `LOAN`
   from `categoriesRead` so a missing loan keeps its previous balance. A nested table,
   a second caption or account data outside a complete row fails the whole page.
   A single unambiguous `nowrap` or `ei_sdsf_titulaire` span between the product
