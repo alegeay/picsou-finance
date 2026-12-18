@@ -2426,6 +2426,72 @@ async fn a_second_factor_started_at_one_site_cannot_be_completed_at_the_other() 
 }
 
 #[tokio::test]
+async fn credit_mutuel_pauses_a_delegated_holder_and_retains_uncertain_loan_balances() {
+    let bank = cic_bank("").await;
+    let page =
+        cic_accounts_page(&cic_loans_table()).replacen("M JOHN DOE", "Mme Camille Exemple", 1);
+    Mock::given(path(cic::ACCOUNTS_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_string(page.clone()))
+        .with_priority(2)
+        .up_to_n_times(2)
+        .mount(&bank)
+        .await;
+    let app = TestApp::builder()
+        .with_admin()
+        .env("CREDIT_MUTUEL_BASE_URL", bank.uri())
+        .spawn()
+        .await;
+    let (client, _) = admin_client(&app).await;
+    let login = client
+        .post("/api/cic/auth/initiate")
+        .json(&json!({"login":"12345678","password":"secret","bank":"CREDIT_MUTUEL"}))
+        .send()
+        .await;
+    assert_eq!(login.status, 200);
+    settle(&app).await;
+    let choices = client.get("/api/cic/selection").send().await.json();
+    assert_eq!(choices["needsReview"], true);
+    assert_eq!(client.get("/api/accounts").send().await.json(), json!([]));
+    let selected: Vec<_> = choices["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["holder"] == "M JOHN DOE")
+        .map(|a| &a["id"])
+        .collect();
+    assert_eq!(selected.len(), 4);
+    let updated = client
+        .put("/api/cic/selection")
+        .json(&json!({"revision":choices["revision"],"selectedIds":selected}))
+        .send()
+        .await;
+    assert_eq!(updated.status, 200);
+    assert_eq!(client.post("/api/cic/sync").send().await.status, 202);
+    settle(&app).await;
+    let dashboard = client.get("/api/dashboard").send().await.json();
+    assert_eq!(d(&dashboard["totalLiabilities"].to_string()), d("8500"));
+    assert_eq!(d(&dashboard["totalNetWorth"].to_string()), d("400.50"));
+
+    // A payment replaces the principal. Deposits can still be updated independently.
+    let changed = page
+        .replace("PRÊT IMMOBILIER", "Mensualité du prêt")
+        .replace("-8&nbsp;500,00 EUR", "300,00 EUR")
+        .replace("+800,00 EUR", "+805,00 EUR");
+    Mock::given(path(cic::ACCOUNTS_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_string(changed))
+        .with_priority(1)
+        .mount(&bank)
+        .await;
+    assert_eq!(client.post("/api/cic/sync").send().await.status, 202);
+    settle(&app).await;
+    let after = client.get("/api/cic/selection").send().await.json();
+    assert_eq!(after["loansIncomplete"], true);
+    let totals = client.get("/api/dashboard").send().await.json();
+    assert_eq!(d(&totals["totalLiabilities"].to_string()), d("8500"));
+    assert_eq!(d(&totals["totalNetWorth"].to_string()), d("405.50"));
+}
+
+#[tokio::test]
 async fn credit_mutuel_runs_natively_by_default_through_test_app() {
     let cic_site = cic_bank("").await;
     let credit_mutuel = cic_bank("").await;
@@ -2458,6 +2524,17 @@ async fn credit_mutuel_runs_natively_by_default_through_test_app() {
     .unwrap();
     assert_eq!(rows.len(), 5);
     assert!(rows.iter().all(|(_, provider)| provider == "Crédit Mutuel"));
+    let selection = client.get("/api/cic/selection").send().await.json();
+    assert_eq!(selection["accounts"].as_array().unwrap().len(), 5);
+    assert!(
+        selection["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["holder"] == "M JOHN DOE" && a["selected"] == true)
+    );
+    assert!(!selection.to_string().contains("10000000123456"));
+    assert_eq!(selection["needsReview"], false);
     assert_eq!(requests_to(&cic_site).await, 0);
 }
 

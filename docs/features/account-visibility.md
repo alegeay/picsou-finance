@@ -1,6 +1,6 @@
 # Feature: Account Visibility (hidden accounts)
 
-> Last updated: 2026-12-16
+> Last updated: 2026-12-18
 
 ## Context
 
@@ -9,6 +9,11 @@ without stopping its sync — soft-delete (`deleted_at`) does both today, which 
 for e.g. an old Revolut pocket she no longer looks at but still wants tracked in the background.
 This feature adds a `hidden` flag that is purely a *display* preference: the account keeps syncing,
 exporting, and being scheduled exactly like a visible one.
+
+The [CIC and Crédit Mutuel account selector](cic-banking.md#choosing-accounts)
+records a separate sync choice. Pausing an account there also sets `hidden` and
+remembers its previous value. Selecting the account again restores that value.
+Toggling visibility alone never changes which balances the connector imports.
 
 ## How it works
 

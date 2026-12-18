@@ -47,6 +47,8 @@ use crate::ledger::sync_values::{clean, limit};
 use crate::ledger::valuation::{self, SnapshotContext};
 use crate::routes::Routes;
 
+mod selection;
+
 const BANK: SidecarBank = SidecarBank::Cic;
 const EXTERNAL_ID_PREFIX: &str = "cic_";
 /// What the sidecar may return; anything else is refused, not stored.
@@ -83,6 +85,8 @@ pub fn register(routes: &mut Routes) {
         .post("/api/cic/auth/complete", complete)
         .post("/api/cic/sync", sync_now)
         .get("/api/cic/status", status)
+        .get("/api/cic/selection", selection::get)
+        .put("/api/cic/selection", selection::replace)
         .delete("/api/cic/session", clear);
 }
 
@@ -629,6 +633,7 @@ pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncRes
 struct AccountData {
     external_id: Option<String>,
     name: Option<String>,
+    holder: Option<String>,
     #[serde(rename = "type")]
     account_type: Option<AccountType>,
     balance_eur: Option<Decimal>,
@@ -790,6 +795,7 @@ async fn login_of(state: &AppState, job: &SyncJob) -> JobResult<(Site, Option<Cr
 }
 
 pub struct PreparedAccount {
+    holder: Option<String>,
     external_id: String,
     name: String,
     account_type: AccountType,
@@ -859,6 +865,14 @@ fn prepare_accounts(fetched: Vec<AccountData>) -> Result<Vec<PreparedAccount>, S
         prepared.push(PreparedAccount {
             external_id,
             name: limit(account.name.as_deref(), 100, "CIC"),
+            holder: account
+                .holder
+                .map(|name| name.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|s| {
+                    s.chars().count() <= 100
+                        && s.chars().any(char::is_alphabetic)
+                        && !s.chars().any(char::is_numeric)
+                }),
             account_type,
             // The ledger subtracts LOAN principal when computing net worth.
             balance_eur: if account_type == AccountType::Loan {
@@ -942,15 +956,34 @@ impl SyncStrategy for Strategy {
         let provider = fetched.site.provider();
         let imported =
             accounts::find_all_by_member_and_provider(&mut *conn, job.member_id, provider).await?;
+        // The template holds the session lock. Re-read the selection here so a change
+        // during the bank request also governs this import and any zero snapshots.
+        let mut selection =
+            selection::Catalog::load(state, conn, job.member_id, fetched.site, &imported).await?;
+        selection.discover(fetched, &imported);
+        selection
+            .save(state, conn, job.member_id, fetched.site)
+            .await?;
         let ctx = SnapshotContext {
             prices: &*state.ledger.prices,
             today: state.clock.today(),
             now: state.clock.now(),
         };
         for data in &fetched.accounts {
-            upsert_account(conn, &ctx, data, provider, job.member_id, synced_at).await?;
+            if selection.includes(&data.external_id) {
+                upsert_account(conn, &ctx, data, provider, job.member_id, synced_at).await?;
+            }
         }
-        close_unlisted_accounts(conn, &ctx, fetched, &imported, job.member_id, synced_at).await
+        close_unlisted_accounts(
+            conn,
+            &ctx,
+            fetched,
+            &imported,
+            &selection,
+            job.member_id,
+            synced_at,
+        )
+        .await
     }
 
     fn describe(&self, fetched: &Fetched) -> String {
@@ -983,6 +1016,17 @@ async fn upsert_account(
         accounts::find_by_external_id_and_member(&mut *conn, &data.external_id, member_id).await?;
     let saved = match existing {
         Some(mut account) => {
+            // The two sites share the legacy cic_ prefix. An equal number is
+            // insufficient evidence to move either the history or the selection.
+            if account.provider.as_deref().is_some_and(|p| {
+                matches!(p, providers::CIC | providers::CREDIT_MUTUEL) && p != provider
+            }) {
+                return Err(error(
+                    SidecarErrorCode::InvalidData,
+                    "Account belongs to the other site",
+                )
+                .into());
+            }
             account.name = data.name.clone();
             account.account_type = data.account_type;
             account.provider = Some(provider.to_owned());
@@ -1033,6 +1077,7 @@ async fn close_unlisted_accounts(
     ctx: &SnapshotContext<'_>,
     fetched: &Fetched,
     imported: &[Account],
+    selection: &selection::Catalog,
     member_id: i64,
     synced_at: DateTime<Utc>,
 ) -> JobResult<()> {
@@ -1048,6 +1093,7 @@ async fn close_unlisted_accounts(
         if !external_id.starts_with(EXTERNAL_ID_PREFIX)
             || listed.contains(external_id)
             || account.is_manual
+            || !selection.includes(external_id)
         {
             continue;
         }

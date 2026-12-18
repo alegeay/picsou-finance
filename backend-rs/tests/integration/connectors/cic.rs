@@ -1377,3 +1377,367 @@ async fn editing_the_provider_does_not_hide_an_account_from_its_sites_sync() {
     let lender = edit_account(&app, &client, "cic_gone", "PEER_LOAN", Some("Paul")).await;
     assert_eq!(lender, "Paul");
 }
+
+const SELECTION: &str = "/api/cic/selection";
+
+fn held_account(id: &str, holder: &str, kind: &str, amount: &str) -> Value {
+    let mut row = account(id, kind, amount);
+    row["name"] = json!("Contrat test");
+    row["holder"] = json!(holder);
+    row
+}
+
+async fn selection(client: &Client) -> Value {
+    let response = client.get(SELECTION).send().await;
+    assert_eq!(response.status, 200);
+    response.json()
+}
+
+async fn choose(client: &Client, current: &Value, ids: &[Value]) -> u16 {
+    client
+        .put(SELECTION)
+        .json(&json!({"revision":current["revision"], "selectedIds":ids}))
+        .send()
+        .await
+        .status
+        .as_u16()
+}
+
+#[tokio::test]
+async fn credit_mutuel_waits_for_a_choice_when_several_holders_share_the_login() {
+    let bank = MockServer::start().await;
+    let app = app_with_sidecar(URL, &bank).await;
+    let (client, id) = admin(&app).await;
+    store_credentials(
+        &app,
+        id,
+        "session",
+        json!({"login":LOGIN,"password":"secret","bank":CREDIT_MUTUEL}),
+    )
+    .await;
+    answer(
+        &bank,
+        "/accounts/listing",
+        listing(
+            vec![
+                held_account("1234567801", "Sam Test", "CHECKING", "10"),
+                held_account("1234567802", "Lou Test", "LIVRET_A", "20"),
+                held_account("1234567803", "Sam Test", "LOAN", "-42.75"),
+            ],
+            &["CHECKING", "SAVINGS", "LOAN"],
+        ),
+    )
+    .await;
+    assert_eq!(client.post("/api/cic/sync").send().await.status, 202);
+    settle(&app).await;
+    assert_eq!(status(&client).await["syncStatus"], "SUCCESS");
+    assert!(balances(&app).await.is_empty());
+    let choices = selection(&client).await;
+    assert_eq!(choices["bank"], "CREDIT_MUTUEL");
+    assert_eq!(choices["needsReview"], true);
+    assert!(!choices.to_string().contains("12345678"));
+    assert!(!choices.to_string().contains("42.75"));
+    let items = choices["accounts"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert!(items.iter().all(|item| item["selected"] == false));
+    let selected: Vec<_> = items
+        .iter()
+        .filter(|a| a["holder"] == "Sam Test")
+        .map(|a| a["id"].clone())
+        .collect();
+    assert_eq!(selected.len(), 2);
+    assert_eq!(choose(&client, &choices, &selected).await, 200);
+    assert_eq!(selection(&client).await["needsReview"], false);
+    assert_eq!(client.post("/api/cic/sync").send().await.status, 202);
+    settle(&app).await;
+    assert_eq!(
+        balances(&app).await,
+        vec![
+            ("cic_1234567801".into(), d("10")),
+            ("cic_1234567803".into(), d("42.75"))
+        ]
+    );
+    let stored: String = picsou::db::query_scalar(
+        "SELECT encrypted_selection FROM cic_account_selection WHERE member_id=$1 AND bank='CREDIT_MUTUEL'",
+    )
+    .bind(id)
+    .fetch_one(&app.state.db)
+    .await
+    .unwrap();
+    assert!(!stored.contains("Sam Test"));
+    assert!(!app.state.crypto.decrypt(&stored).unwrap().contains("42.75"));
+}
+
+#[tokio::test]
+async fn a_paused_account_is_hidden_and_keeps_its_balance_and_history_until_resumed() {
+    let bank = MockServer::start().await;
+    let app = app_with_sidecar(URL, &bank).await;
+    let (client, member_id) = admin(&app).await;
+    answer(
+        &bank,
+        "/accounts/listing",
+        listing(
+            vec![
+                account("101", "CHECKING", "11"),
+                account("102", "LIVRET_A", "22"),
+            ],
+            &["CHECKING", "SAVINGS"],
+        ),
+    )
+    .await;
+    login(&bank, &app, &client).await;
+    let before = selection(&client).await;
+    let first = before["accounts"][0]["id"].clone();
+    let both = [first.clone(), before["accounts"][1]["id"].clone()];
+    assert_eq!(choose(&client, &before, &[first]).await, 200);
+    let shown = client.get("/api/accounts").send().await.json();
+    assert_eq!(shown.as_array().unwrap().len(), 1);
+    let all = client
+        .get("/api/accounts?includeHidden=true")
+        .send()
+        .await
+        .json();
+    assert_eq!(all.as_array().unwrap().len(), 2);
+    assert_eq!(
+        all.as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["hidden"] == true)
+            .count(),
+        1
+    );
+    bank.reset().await;
+    answer(
+        &bank,
+        "/accounts/listing",
+        listing(
+            vec![
+                account("101", "CHECKING", "13"),
+                account("102", "LIVRET_A", "999"),
+                account("103", "SAVINGS", "50"),
+            ],
+            &["CHECKING", "SAVINGS"],
+        ),
+    )
+    .await;
+    app.clock.advance(std::time::Duration::from_secs(86400));
+    picsou::connectors::cic::resync_reporting(&app.state, member_id).await;
+    settle(&app).await;
+    assert_eq!(
+        balances(&app).await,
+        vec![("cic_101".into(), d("13")), ("cic_102".into(), d("22"))]
+    );
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM balance_snapshot").await,
+        3
+    );
+    // The local access token expired overnight. The bank session was reused.
+    let client = app.login_admin().await;
+    let after = selection(&client).await;
+    assert_eq!(after["needsReview"], true);
+    assert_eq!(after["accounts"][2]["selected"], false);
+    assert_eq!(choose(&client, &after, &both).await, 200);
+    assert_eq!(
+        client
+            .get("/api/accounts")
+            .send()
+            .await
+            .json()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(client.post("/api/cic/sync").send().await.status, 202);
+    settle(&app).await;
+    assert_eq!(
+        balances(&app).await,
+        vec![("cic_101".into(), d("13")), ("cic_102".into(), d("999"))]
+    );
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM balance_snapshot").await,
+        4
+    );
+}
+
+#[tokio::test]
+async fn cic_selection_handles_existing_accounts_without_a_bank_call_and_rejects_stale_or_foreign_edits()
+ {
+    let bank = MockServer::start().await;
+    let app = app_with_sidecar(URL, &bank).await;
+    let (owner, id) = admin(&app).await;
+    let (other, other_id) = member(&app, "other").await;
+    let anonymous = app.client();
+    assert_eq!(anonymous.get(SELECTION).send().await.status, 401);
+    assert_eq!(
+        choose(&anonymous, &json!({"revision":"invalid"}), &[]).await,
+        401
+    );
+    store_with_credentials(&app, id, "one").await;
+    insert_account(&app, id, "cic_12345678", "CHECKING", "27").await;
+    let before = selection(&owner).await;
+    assert_eq!(before["accounts"][0]["lastDigits"], "5678");
+    assert_eq!(before["accounts"][0]["selected"], true);
+    assert!(before["accounts"][0].get("holder").is_none());
+    assert_eq!(other.get(SELECTION).send().await.status, 404);
+    store_with_credentials(&app, other_id, "two").await;
+    let foreign = selection(&other).await;
+    assert_eq!(foreign["accounts"], json!([]));
+    let key = before["accounts"][0]["id"].clone();
+    assert_eq!(
+        choose(&other, &foreign, std::slice::from_ref(&key)).await,
+        400
+    );
+    assert_eq!(choose(&owner, &before, &[key.clone(), key]).await, 400);
+    assert_eq!(choose(&owner, &before, &[]).await, 200);
+    assert_eq!(choose(&owner, &before, &[]).await, 409);
+    assert_eq!(owner.get("/api/accounts").send().await.json(), json!([]));
+    assert!(bank.received_requests().await.unwrap().is_empty());
+    answer(
+        &bank,
+        "/accounts/listing",
+        listing(
+            vec![account("999", "LIVRET_A", "17")],
+            &["CHECKING", "SAVINGS"],
+        ),
+    )
+    .await;
+    assert_eq!(owner.post("/api/cic/sync").send().await.status, 202);
+    settle(&app).await;
+    assert_eq!(balances(&app).await, vec![("cic_12345678".into(), d("27"))]);
+}
+
+#[tokio::test]
+async fn a_selection_saved_during_the_bank_request_wins_and_preserves_manual_visibility() {
+    use std::time::Duration;
+    let bank = MockServer::start().await;
+    let app = app_with_sidecar(URL, &bank).await;
+    let (client, id) = admin(&app).await;
+    store_with_credentials(&app, id, "one").await;
+    insert_account(&app, id, "cic_101", "LIVRET_A", "27").await;
+    let old = client.get("/api/accounts").send().await.json();
+    let path_visibility = format!("/api/accounts/{}/visibility", old[0]["id"]);
+    assert_eq!(
+        client
+            .put(&path_visibility)
+            .json(&json!({"hidden":true}))
+            .send()
+            .await
+            .status,
+        200
+    );
+    let initial = selection(&client).await;
+    let in_flight = std::sync::Arc::new(tokio::sync::Notify::new());
+    Mock::given(method("POST"))
+        .and(path("/accounts/listing"))
+        .respond_with(super::support::DelayedNotify {
+            in_flight: in_flight.clone(),
+            delay: Duration::from_millis(450),
+            body: listing(
+                vec![
+                    account("101", "LIVRET_A", "9999"),
+                    held_account("202", "N° 23456789", "CHECKING", "50"),
+                ],
+                &["SAVINGS", "CHECKING"],
+            ),
+        })
+        .mount(&bank)
+        .await;
+    assert_eq!(client.post("/api/cic/sync").send().await.status, 202);
+    tokio::time::timeout(Duration::from_secs(5), in_flight.notified())
+        .await
+        .expect("listing request");
+    assert_eq!(choose(&client, &initial, &[]).await, 200);
+    settle(&app).await;
+    assert_eq!(status(&client).await["syncStatus"], "SUCCESS");
+    assert_eq!(balances(&app).await, vec![("cic_101".into(), d("27"))]);
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM balance_snapshot").await,
+        0
+    );
+    let current = selection(&client).await;
+    assert_eq!(current["accounts"].as_array().unwrap().len(), 2);
+    assert!(!current.to_string().contains("23456789"));
+    assert_eq!(
+        choose(&client, &current, &[initial["accounts"][0]["id"].clone()]).await,
+        200
+    );
+    assert_eq!(client.get("/api/accounts").send().await.json(), json!([]));
+    // A proposed, never imported account must disappear if access has been revoked.
+    bank.reset().await;
+    answer(
+        &bank,
+        "/accounts/listing",
+        listing(
+            vec![account("101", "LIVRET_A", "45")],
+            &["SAVINGS", "CHECKING"],
+        ),
+    )
+    .await;
+    assert_eq!(client.post("/api/cic/sync").send().await.status, 202);
+    settle(&app).await;
+    assert_eq!(
+        selection(&client).await["accounts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(balances(&app).await, vec![("cic_101".into(), d("45"))]);
+    assert_eq!(client.get("/api/accounts").send().await.json(), json!([]));
+}
+
+#[tokio::test]
+async fn an_unreadable_selection_never_reactivates_excluded_accounts() {
+    let bank = MockServer::start().await;
+    let app = app_with_sidecar(URL, &bank).await;
+    let (client, id) = admin(&app).await;
+    store_with_credentials(&app, id, "one").await;
+    insert_account(&app, id, "cic_01", "LIVRET_A", "41").await;
+    let initial = selection(&client).await;
+    assert_eq!(choose(&client, &initial, &[]).await, 200);
+    picsou::db::query(
+        "UPDATE cic_account_selection SET encrypted_selection = 'unreadable' WHERE member_id = $1",
+    )
+    .bind(id)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    answer(
+        &bank,
+        "/accounts/listing",
+        listing(vec![account("01", "LIVRET_A", "77")], &["SAVINGS"]),
+    )
+    .await;
+    assert_eq!(client.post("/api/cic/sync").send().await.status, 202);
+    settle(&app).await;
+    assert_eq!(status(&client).await["syncStatus"], "FAILED");
+    assert_eq!(balances(&app).await, vec![("cic_01".into(), d("41"))]);
+    assert_eq!(client.get("/api/accounts").send().await.json(), json!([]));
+}
+
+#[tokio::test]
+async fn credit_mutuel_cannot_take_over_a_cic_account_with_the_same_number() {
+    let bank = MockServer::start().await;
+    let app = app_with_sidecar(URL, &bank).await;
+    let (client, id) = admin(&app).await;
+    insert_account(&app, id, "cic_101", "CHECKING", "45").await;
+    store_credentials(
+        &app,
+        id,
+        "one",
+        json!({"login":LOGIN,"password":"secret","bank":CREDIT_MUTUEL}),
+    )
+    .await;
+    answer(
+        &bank,
+        "/accounts/listing",
+        listing(vec![account("101", "CHECKING", "2543")], &["CHECKING"]),
+    )
+    .await;
+    assert_eq!(client.post("/api/cic/sync").send().await.status, 202);
+    settle(&app).await;
+    assert_eq!(status(&client).await["lastSyncError"], "INVALID_DATA");
+    assert_eq!(balances(&app).await, vec![("cic_101".into(), d("45"))]);
+    assert_eq!(selection(&client).await["accounts"], json!([]));
+}

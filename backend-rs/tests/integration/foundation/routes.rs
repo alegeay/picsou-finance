@@ -46,6 +46,8 @@ const FRAMEWORK_ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/revolut/webview/cancel/{}"),
     // Additive Rust endpoints (not in Java).
     ("POST", "/api/admin/settings/ai/models"),
+    ("GET", "/api/cic/selection"),
+    ("PUT", "/api/cic/selection"),
     ("GET", "/api/accounts/deleted"),
     ("GET", "/api/accounts/holdings"),
     ("POST", "/api/accounts/{}/restore"),

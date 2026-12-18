@@ -1,4 +1,4 @@
-# Feature: CIC and Crédit Mutuel online banking and loans
+# Feature: CIC and Crédit Mutuel online banking, delegated accounts and loans
 
 > Last updated: 2026-12-18
 
@@ -7,6 +7,47 @@
 Enable Banking can return a CIC current account while missing savings accounts such as a
 Livret A, LDDS or PEL. Picsou reads current and savings balances directly from the CIC or
 Crédit Mutuel customer site. It also reads outstanding loan principal. It imports balances only.
+One login can include accounts held by other people under a delegation.
+
+## Choosing accounts
+
+Open **CIC / Crédit Mutuel** on `/sync?tab=cic`. On upgrade, the member can already
+pause previously imported accounts using their names and last four digits. The next
+successful sync adds any available holder labels and discovers loans.
+
+- Each named holder has a checkbox that selects or clears their group. Members can
+  then choose individual accounts. A missing or ambiguous holder leaves only individual
+  choices. Privacy mode masks holder names, account names and digits.
+- On a first read with several holder labels, new accounts wait for review. A mixture
+  of named and unnamed rows also requires review. Previously imported accounts stay
+  selected until the member changes them. A single group syncs automatically until the
+  member saves a selection. From then on, each new account requires explicit approval.
+- Saving hides excluded accounts from net worth and stops their balance updates and
+  closure snapshots, including during scheduled syncs. Their history is retained.
+  Reselecting them restores their previous visibility. The ordinary
+  [visibility setting](account-visibility.md) on its own still allows updates.
+- The bank serves the entire overview in one response. Picsou applies the selection
+  locally and never requests a separate statement for a paused account. Saving a
+  selection alone makes no bank request. When adding a new account with a live session,
+  **Save and sync** explicitly requests a fresh overview after saving. Otherwise the
+  balance arrives on the next successful sync.
+
+### Storage and API
+
+`GET /api/cic/selection` returns the current member's choices for the connected site,
+a revision, and the `needsReview`, `restricted` and `loansIncomplete` flags. The response
+uses local choice IDs and account suffixes. It omits balances and bank IDs.
+`PUT /api/cic/selection` accepts `{revision, selectedIds}`. An empty list pauses all
+accounts. A stale revision returns 409. Unknown or repeated IDs return 400.
+Both writes and sync commits take the session lock, so a change made during the
+bank request applies to that import. Changing bank or member cannot transfer a choice.
+
+PostgreSQL V173 and SQLite V20 add `cic_account_selection`, keyed by member and bank.
+Its encrypted catalogue holds account identities, display labels, consent, prior
+visibility and review state. Balances stay in the ledger. The catalogue survives
+session renewal and disconnection. A corrupt catalogue fails the import. Soft-deleted
+accounts stay excluded. Proposed accounts disappear if a complete listing for their
+category no longer includes them.
 
 ## Deployment and upgrades
 
@@ -44,7 +85,8 @@ confirmation. Employee savings (`cmes-auth`) has a separate session and still us
   from `categoriesRead` so a missing loan keeps its previous balance. A nested table,
   a second caption or account data outside a complete row fails the whole page.
   A single unambiguous `nowrap` or `ei_sdsf_titulaire` span between the product
-  and the number supplies the optional holder. It is a display hint.
+  and the number supplies the optional holder. It is a display hint. The selection
+  matches accounts by external ID, even if a label changes.
   Other categories are skipped only when their rows contain no account-number markers
   or balance data. A product title alone, such as "Vos contrats et nos offres", can be a
   contract or offer link without a balance, including when accompanied by an empty `ei_sdsf_solde` cell.
@@ -133,7 +175,7 @@ confirmation. Employee savings (`cmes-auth`) has a separate session and still us
   `/auth/initiate` and `/auth/reconnect` share 5 password checks per IP per 15 min; `/auth/complete`
   has its own 10, so retyped SMS codes do not use them up. An account a complete fetch no longer
   lists is closed at zero (balance 0, zero snapshot), not soft-deleted, so it can come back; only
-  when its table (current, savings or loan) was completely read.
+  when its table (current, savings or loan) was completely read and it is selected.
   `/accounts/listing` answers `{accounts, categoriesRead, loansIncomplete}`.
   `categoriesRead` names the in-scope tables that the connector could fully read, an
   empty one included: closing the last livret leaves an empty savings table and closes the account,
@@ -175,7 +217,8 @@ login says which site it is for.
 - **Accounts**: a `LIVRET BLEU`, the name Crédit Mutuel gives its Livret A, is typed `LIVRET_A`.
   `account.provider` is `Crédit Mutuel`, which also names the connection
   (`connectionLabel`); the external id keeps the connector's `cic_` prefix. A sync only closes unlisted accounts of its own site: accounts imported from the
-  other site by an earlier connection are left as they were. The provider is the only record
+  other site by an earlier connection are left as they were. A number already associated with
+  the other site fails the import with `INVALID_DATA` to protect its history. The provider is the only record
   of an account's site, so editing a synced `cic_` account keeps it, unless the edit converts the
   account to an SCPI or a peer loan. An unlisted account relabelled before that rule is closed once
   its provider is set back to the site's name; one labelled with the other site's name cannot be set
@@ -254,7 +297,10 @@ two in Settings → Accounts.
   and privacy of parser errors.
 - `backend-rs/tests/integration/connectors/cic.rs` uses an explicit HTTP override.
   It covers legacy listing fallback, category-aware closure, failed imports, login
-  quotas, member isolation and session revocation.
+  quotas, member isolation, session revocation, expired revisions, visibility restoration,
+  unreadable preferences and a selection changed during a bank request.
+- `frontend/src/pages/sync/CicTab.test.tsx` covers group and individual choices,
+  privacy mode, errors, a stale revision and the explicit sync after opting in.
 - `backend-rs/tests/integration/admin.rs` checks that a native CIC session causes
   no missing-container alert. A custom HTTP sidecar still needs a `/health` endpoint
   reporting the `sidecar-python` base.
