@@ -1220,7 +1220,7 @@ pub fn parse_accounts_listing(page: &str) -> Result<AccountsListing, AccountsFor
 // A loan lookup needs the chosen row's link, which should never be part of a listing.
 fn parse_listing(
     page: &str,
-    mut visit: impl FnMut(&ParsedAccount, &str),
+    mut visit_loan: impl FnMut(Option<&ParsedAccount>, &str),
 ) -> Result<AccountsListing, AccountsFormatError> {
     if !DOCUMENT_END_RE.is_match(page) {
         return Err(AccountsFormatError::new(
@@ -1313,6 +1313,7 @@ fn parse_listing(
                 // Loan layouts vary. Never interpret a payment as outstanding principal
                 // or certify an incomplete loan table for account closure.
                 Err(_) if category == LOANS_CATEGORY => {
+                    visit_loan(None, cells);
                     incomplete = true;
                     continue;
                 }
@@ -1324,7 +1325,9 @@ fn parse_listing(
                     "The same account is listed twice",
                 ));
             }
-            visit(&parsed, cells);
+            if category == LOANS_CATEGORY {
+                visit_loan(Some(&parsed), cells);
+            }
             accounts.push(parsed);
         }
 

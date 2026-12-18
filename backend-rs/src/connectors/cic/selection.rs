@@ -187,11 +187,11 @@ impl Catalog {
                 .iter_mut()
                 .find(|a| a.external_id == data.external_id)
             {
-                if row.selected || row.holder.is_none() {
-                    row.holder.clone_from(&data.holder);
-                    row.name.clone_from(&data.name);
-                    row.kind = data.account_type;
-                }
+                // A paused account can still be the payer of a selected loan.
+                // Keep its identity current without writing to the ledger.
+                row.holder.clone_from(&data.holder);
+                row.name.clone_from(&data.name);
+                row.kind = data.account_type;
                 continue;
             }
             self.needs_review |= self.restricted;

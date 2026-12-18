@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::{
     ACCOUNTS_PATH, DOCUMENT_END_RE, EuroInfoClient, FORMAT_CHANGED, NativeSidecarError,
-    ParsedAccount, TITLE_RE, fold_upper, parse_listing, text_of, visible_html,
+    ParsedAccount, ROW_RE, TITLE_RE, fold_upper, parse_listing, text_of, visible_html,
 };
 use crate::native_sidecars::euro_info::parse_attrs;
 
@@ -39,14 +39,21 @@ pub(super) async fn lookup(
     jar.restore_json(&req.session_state, "INVALID_DATA")?;
     let overview = euro.fetch_page(&client, ACCOUNTS_PATH, "Accounts").await?;
     let mut href = None;
-    let (accounts, skipped, _) = parse_listing(&overview, |a, row| {
-        if a.account_type == "LOAN" && a.id == req.loan_id && a.holder.is_none() {
-            href = title_link(row);
+    let mut uncertain = false;
+    let (accounts, _, _) = parse_listing(&overview, |loan, row| {
+        if let Some(loan) = loan {
+            if loan.id == req.loan_id && loan.holder.is_none() {
+                href = title_link(row);
+            }
+        } else {
+            // An unreadable balance on a different contract does not taint this link.
+            uncertain |= super::principal::number(row)
+                .is_none_or(|id| id == req.loan_id || !matches!(id.len(), 16 | 17));
         }
     })
     .map_err(|_| NativeSidecarError::new(StatusCode::BAD_GATEWAY, FORMAT_CHANGED))?;
     let no_match = json!({"paymentAccount":null});
-    if skipped.iter().any(|name| name == super::LOANS_CATEGORY) {
+    if uncertain {
         return Ok(no_match);
     }
     let Some(href) = href else {
@@ -119,10 +126,14 @@ fn title_link(row: &str) -> Option<String> {
 }
 
 static CELL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?is)<(th|td|dt|dd)\b[^>]*>(.*?)</(th|td|dt|dd)\s*>").expect("static regex")
+    Regex::new(concat!(
+        r"(?is)</?(?:table|dl|h[1-6])\b[^>]*>|",
+        r#"<(th|td|dt|dd|caption)\b((?:[^>"']|"[^"]*"|'[^']*')*)>(.*?)</(th|td|dt|dd|caption)\s*>"#
+    ))
+    .expect("static regex")
 });
 
-fn debit_label(raw: &str) -> bool {
+fn debit_label(raw: &str, repayment_section: bool) -> bool {
     // Inline elements may put whitespace on either side of an abbreviation.
     let label = fold_upper(&text_of(raw))
         .replace('.', "")
@@ -149,15 +160,20 @@ fn debit_label(raw: &str) -> bool {
     .into_iter()
     .find_map(|prefix| label.strip_prefix(prefix))
     .unwrap_or(label);
+    if matches!(label, "RIB" | "IBAN") {
+        return repayment_section;
+    }
     matches!(
         label,
-        "RIB"
-            | "IBAN"
-            | "RIB DE PRELEVEMENT"
+        "RIB DE PRELEVEMENT"
             | "IBAN DE PRELEVEMENT"
             | "COMPTE DE PRELEVEMENT"
             | "COMPTE DE PRELEVEMENT DES ECHEANCES"
+            | "COMPTE DE PRELEVEMENT DES MENSUALITES"
+            | "COMPTE DE PRELEVEMENT DU PRET"
             | "COMPTE DE REMBOURSEMENT"
+            | "COMPTE DE REMBOURSEMENT DU PRET"
+            | "COMPTE PRELEVE"
             | "COMPTE DE DEBIT"
             | "COMPTE DEBITE"
             | "COMPTE A DEBITER"
@@ -223,25 +239,47 @@ pub fn payment_account<'a>(
     let mut number: Option<String> = None;
     // Pair adjacent cells only. A heading spanning columns must not swallow a
     // label on the next row, nor can a dangling label borrow another row's value.
+    // A standalone field is already scoped by its caller. Within a bank page,
+    // a bare RIB/IBAN needs its own repayment heading, never a neighbouring table.
+    let fragment = visible.trim();
+    let mut repayment_section = ROW_RE
+        .find(fragment)
+        .is_some_and(|m| m.as_str() == fragment);
     let mut cells = CELL.captures_iter(&visible);
     while let Some(label) = cells.next() {
-        if !debit_label(&label[2]) {
+        let Some(tag) = label.get(1) else {
+            repayment_section = false;
+            continue;
+        };
+        let tag = tag.as_str().to_ascii_lowercase();
+        if !label[4].eq_ignore_ascii_case(&tag) {
+            return None;
+        }
+        if tag == "caption"
+            || (tag == "th"
+                && parse_attrs(&label[2])
+                    .get("colspan")
+                    .is_some_and(|s| s != "1"))
+        {
+            repayment_section = debit_label(&label[3], false);
+            continue;
+        }
+        if !debit_label(&label[3], repayment_section) {
             continue;
         }
         let value = cells.next()?;
         let gap = visible.get(label.get(0)?.end()..value.get(0)?.start())?;
-        let pair = (label[1].to_ascii_lowercase(), value[1].to_ascii_lowercase());
+        let value_tag = value.get(1)?.as_str().to_ascii_lowercase();
         if !gap.trim().is_empty()
-            || !label[1].eq_ignore_ascii_case(&label[3])
-            || !value[1].eq_ignore_ascii_case(&value[3])
+            || !value[4].eq_ignore_ascii_case(&value_tag)
             || !matches!(
-                (pair.0.as_str(), pair.1.as_str()),
+                (tag.as_str(), value_tag.as_str()),
                 ("th" | "td", "td") | ("dt", "dd")
             )
         {
             return None;
         }
-        let candidate = reference(&value[2])?;
+        let candidate = reference(&value[3])?;
         if number.as_ref().is_some_and(|id| id != &candidate) {
             return None;
         }

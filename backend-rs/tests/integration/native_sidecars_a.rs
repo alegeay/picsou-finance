@@ -2827,6 +2827,107 @@ fn cic_loan_payment_requires_a_complete_unambiguous_current_account() {
     );
 }
 
+#[test]
+fn cic_loan_only_uses_a_generic_rib_inside_a_repayment_section() {
+    let accounts = cic::parse_accounts(&cic_accounts_page(&cic_loans_table()))
+        .unwrap()
+        .0;
+    let check = move |body: &str| {
+        cic::payment_account(
+            &format!("<html><body>{body}</body></html>"),
+            &accounts,
+            "1000000012345605",
+        )
+        .map(str::to_owned)
+    };
+    let rib = "<tr><th>RIB</th><td>12345 10000 00012345601 04</td></tr>";
+    let credit = format!("<table><caption>Compte de versement du capital</caption>{rib}</table>");
+    let debit =
+        format!("<table><caption>Compte de prélèvement des échéances</caption>{rib}</table>");
+    for unrelated in [
+        credit.clone(),
+        format!("<table>{rib}</table>"),
+        format!("<table><caption>Ancien compte de prélèvement</caption>{rib}</table>"),
+        "<dl><dt>IBAN</dt><dd>FR76 1234 5100 0000 0123 4560 104</dd></dl>".to_owned(),
+        format!("<table><caption>Compte de prélèvement</caption></table>{credit}"),
+    ] {
+        assert_eq!(check(&unrelated), None, "{unrelated}");
+    }
+    let different = credit.replace("12345 10000 00012345601 04", "20000 000123456 01");
+    for context in [
+        debit.clone(),
+        format!("{different}{debit}"),
+        format!("<table><tr><th colspan='2'>Compte de remboursement</th></tr>{rib}</table>"),
+        "<table><tr><th colspan='1'>Compte prélevé</th><td>10000 000123456 01</td></tr></table>"
+            .to_owned(),
+        format!(
+            "{different}<dl><dt>Compte de prélèvement des mensualités</dt><dd>10000 000123456 01</dd></dl>"
+        ),
+    ] {
+        assert_eq!(
+            check(&context).as_deref(),
+            Some("1000000012345601"),
+            "{context}"
+        );
+    }
+    let conflict = debit.replace("12345 10000 00012345601 04", "20000 000123456 01");
+    assert_eq!(check(&format!("{debit}{conflict}")), None);
+    assert_never_panics("cic_loan_context", &[debit, credit], move |input| {
+        let _ = check(input);
+    });
+}
+
+#[tokio::test]
+async fn cic_loan_lookup_allows_an_unrelated_skipped_loan_but_never_an_uncertain_identity() {
+    let site = cic_bank("").await;
+    let native = NativeCic::with_base_urls(&site.uri(), &site.uri());
+    let auth = native
+        .call(
+            Method::POST,
+            "/initiate",
+            json!({"login":"12345678","password":"secret"}),
+        )
+        .await
+        .unwrap();
+    let payload = json!({"loanId":"1000000012345605","sessionState":auth["sessionState"]});
+    let details = "/fr/banque/gec9.aspx";
+    let target = cic_unnamed_loan(&format!("{details}?webid=target"));
+    for (number, expected) in [
+        ("10000 000123456 06", true),
+        ("10000 000123456 05", false),
+        ("10000 ****23456 05", false),
+        ("", false),
+    ] {
+        site.reset().await;
+        let other = cic_account_row(8, "Mensualité du prêt", number, "300,00 EUR");
+        let loans = target.replace("</tbody>", &format!("{other}</tbody>"));
+        Mock::given(path(cic::ACCOUNTS_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_string(cic_accounts_page(&loans)))
+            .expect(1)
+            .mount(&site)
+            .await;
+        let detail = format!(
+            "<html><body>{CIC_LOGOUT}<dl><dt>Compte débité</dt><dd>10000 000123456 01</dd></dl></body></html>"
+        );
+        Mock::given(path(details))
+            .and(query_param("webid", "target"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(detail))
+            .expect(u64::from(expected))
+            .mount(&site)
+            .await;
+        let result = native
+            .call(Method::POST, "/accounts/loan-payment", payload.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            result["paymentAccount"],
+            json!(expected.then_some("1000000012345601")),
+            "{number}"
+        );
+        assert_eq!(requests_to(&site).await, if expected { 2 } else { 1 });
+    }
+}
+
 #[tokio::test]
 async fn cic_loan_payment_accepts_a_regional_consultation_link_in_the_title() {
     let site = cic_bank("").await;

@@ -44,7 +44,11 @@ It never submits a form or starts a new login. Ordinary and scheduled syncs do n
 open loan details.
 
 The reader checks the full branch and account number in an explicitly labelled debit
-field, RIB or French IBAN. It validates check digits when supplied. A masked number,
+field. A generic RIB or French IBAN on a loan page needs a repayment heading in
+the same table. A capital disbursement account alone cannot identify the payer.
+An unreadable amount on a different, fully identified loan does not prevent lookup.
+A missing, masked or repeated loan number prevents an uncertain lookup.
+The reader validates check digits when supplied. A masked number,
 conflicting references, a savings account or an unavailable page leave the choice
 unchanged. The last four digits are display hints only. The bank's detail URL and
 repayment reference stay in memory for this request.
@@ -52,7 +56,9 @@ repayment reference stay in memory for this request.
 Review the proposal and save. Picsou groups the loan with the payer's accounts.
 The payer may differ from the borrower. Linking leaves all checkboxes and balances
 as they were. Clear the link by choosing **Not specified**. A bank-provided borrower
-takes precedence if one appears later. A removed or ineligible payer clears the link.
+takes precedence if one appears later. The catalogue refreshes the payer's identity
+from the overview even when its balance is paused. A removed or ineligible payer
+clears the link.
 
 ### Storage and API
 

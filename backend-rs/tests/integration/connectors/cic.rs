@@ -1541,6 +1541,47 @@ async fn cic_loan_payment_links_are_reversible_without_activating_the_payer_or_t
 }
 
 #[tokio::test]
+async fn cic_loan_refreshes_the_payer_identity_without_resuming_a_paused_account() {
+    let bank = MockServer::start().await;
+    let app = app_with_sidecar(URL, &bank).await;
+    let (client, id) = admin(&app).await;
+    store_with_credentials(&app, id, "state").await;
+    let sync = async |payer: Value| {
+        bank.reset().await;
+        answer(
+            &bank,
+            "/accounts/listing",
+            listing(
+                vec![payer, account("loan_1234567803", "LOAN", "250")],
+                &["CHECKING", "LOAN"],
+            ),
+        )
+        .await;
+        assert_eq!(client.post("/api/cic/sync").send().await.status, 202);
+        settle(&app).await;
+        selection(&client).await
+    };
+    let before = sync(held_account("1234567801", "Sam Test", "CHECKING", "42")).await;
+    let payer = &before["accounts"][0]["id"];
+    let loan = &before["accounts"][1]["id"];
+    let link = json!({"revision":before["revision"],"selectedIds":[loan],
+        "paymentAccounts":{(loan.as_str().unwrap()):payer}});
+    assert_eq!(client.put(SELECTION).json(&link).send().await.status, 200);
+    let renamed = sync(held_account("1234567801", "Lou Test", "CHECKING", "999")).await;
+    assert_eq!(renamed["accounts"][0]["selected"], false);
+    assert_eq!(renamed["accounts"][0]["holder"], "Lou Test");
+    assert_eq!(renamed["accounts"][1]["paymentAccountId"], *payer);
+    let unnamed = sync(account("1234567801", "CHECKING", "999")).await;
+    assert!(unnamed["accounts"][0].get("holder").is_none());
+    assert!(unnamed["accounts"][1].get("paymentAccountId").is_none());
+    assert_eq!(unnamed["accounts"][1]["selected"], true);
+    assert_eq!(
+        balances(&app).await,
+        vec![("cic_loan_1234567803".into(), d("250"))]
+    );
+}
+
+#[tokio::test]
 async fn a_paused_account_is_hidden_and_keeps_its_balance_and_history_until_resumed() {
     let bank = MockServer::start().await;
     let app = app_with_sidecar(URL, &bank).await;
