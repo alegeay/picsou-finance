@@ -1946,6 +1946,38 @@ fn cic_credit_with_header(heading: &str) -> String {
 }
 
 #[test]
+fn cic_loan_revolving_credit_requires_explicit_outstanding_principal() {
+    for name in ["CRÉDIT RENOUVELABLE", "RÉSERVE", "ALLURE LIBRE"] {
+        for (table, known) in [
+            (cic_loans_table(), false),
+            (
+                cic_credit_with_header("<th>Contrat</th><th>Disponible</th><th>Solde</th>"),
+                false,
+            ),
+            (
+                cic_credit_with_header(
+                    "<th>Contrat</th><th>Disponible</th><th>Capital restant dû</th>",
+                ),
+                true,
+            ),
+            (
+                cic_loans_table().replace("ei_sdsf_solde\"", "ei_sdsf_solde\" data-title=\"CRD\""),
+                true,
+            ),
+        ] {
+            let html = table.replace("PRÊT IMMOBILIER", name);
+            let (all, _, _) = cic::parse_accounts_listing(&cic_accounts_page(&html)).unwrap();
+            let loan = all.iter().find(|row| row.account_type == "LOAN");
+            assert_eq!(
+                loan.map(|l| l.balance_eur),
+                known.then(|| d("8500")),
+                "{html}"
+            );
+        }
+    }
+}
+
+#[test]
 fn cic_loan_rejects_unknown_financing_columns_and_conflicting_labels() {
     let bad = "Montant financé";
     for table in [
@@ -2650,7 +2682,7 @@ async fn credit_mutuel_loan_payment_lookup_is_explicit_scoped_and_only_returns_a
         .and(query_param("tab", "details"))
         .respond_with(ResponseTemplate::new(200).set_body_string(detail))
         .with_priority(2)
-        .expect(1)
+        .expect(2) // One explicit payer lookup and one automatic read after opt-in.
         .mount(&bank)
         .await;
     let app = TestApp::builder()
@@ -2736,7 +2768,8 @@ async fn credit_mutuel_loan_payment_lookup_is_explicit_scoped_and_only_returns_a
     assert_eq!(imported.as_array().unwrap().len(), 1);
     assert_eq!(imported[0]["type"], "LOAN");
     assert_eq!(requests_to(&other_bank).await, 0);
-    assert_eq!(requests_to(&bank).await, hits + 3);
+    assert_eq!(requests_to(&bank).await, hits + 4);
+    assert!(imported[0].get("debt").is_none());
 }
 
 #[tokio::test]
@@ -2863,7 +2896,7 @@ async fn cic_loan_terms_never_revalue_an_observed_principal() {
 }
 
 #[tokio::test]
-async fn credit_mutuel_loan_terms_preview_requires_a_selected_owned_loan_and_a_click() {
+async fn credit_mutuel_loan_terms_sync_then_optional_preview_requires_a_selected_owned_loan() {
     const LOOKUP: &str = "/api/cic/loan-terms";
     const DETAILS: &str = "/fr/banque/gec9.aspx";
     let bank = cic_bank("").await;
@@ -2895,7 +2928,7 @@ async fn credit_mutuel_loan_terms_preview_requires_a_selected_owned_loan_and_a_c
         <dt>Date de dernière échéance</dt><dd>20/03/2032</dd></dl></body></html>"
         )))
         .with_priority(2)
-        .expect(1)
+        .expect(2) // One automatic read and one separate read-only preview.
         .mount(&bank)
         .await;
     let app = TestApp::builder()
@@ -2926,6 +2959,32 @@ async fn credit_mutuel_loan_terms_preview_requires_a_selected_owned_loan_and_a_c
             .clone()
     };
     let id = find_id("LOAN");
+    let saved = client
+        .get(&format!("/api/accounts/{id}"))
+        .send()
+        .await
+        .json();
+    for (field, expected) in [
+        ("borrowedAmount", "12000"),
+        ("interestRate", "0.03125"),
+        ("insuranceMonthly", "9.70"),
+        ("fileFees", "180"),
+        ("monthlyPayment", "126.20"),
+    ] {
+        assert_eq!(d(&saved["debt"][field].to_string()), d(expected));
+    }
+    assert_eq!(saved["debt"]["startDate"], "2022-03-20");
+    assert_eq!(saved["debt"]["endDate"], "2032-03-20");
+    assert!(saved["debt"].get("linkedAccountId").is_none());
+    assert_eq!(
+        bank.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == DETAILS)
+            .count(),
+        1
+    );
     let payload = json!({"accountId": id});
     let selection = client.get("/api/cic/selection").send().await.json();
     let before = requests_to(&bank).await;
@@ -2969,6 +3028,394 @@ async fn credit_mutuel_loan_terms_preview_requires_a_selected_owned_loan_and_a_c
     assert_eq!(client.post(LOOKUP).json(&payload).send().await.status, 404);
     assert_eq!(requests_to(&bank).await, before + 2);
     assert_eq!(requests_to(&other).await, 0);
+}
+
+#[tokio::test]
+async fn cic_sync_reads_situations_for_selected_loans_regardless_of_product_name() {
+    const DETAILS: &str = "/fr/banque/gec9.aspx";
+    let bank = cic_bank("").await;
+    let loans = [
+        ("FINANCEMENT MOBILITÉ", "11"),
+        ("PRÊT ÉTUDIANT", "12"),
+        ("PRÊT TRAVAUX", "13"),
+    ]
+    .map(|(product, code)| {
+        cic_account_row(
+            4,
+            product,
+            &format!("10000 000123456 {code}"),
+            "-3 000,00 EUR",
+        )
+        .replace(
+            "https://www.cic.fr/fr/banque/mouvements.html?webid=0a4",
+            &format!("{DETAILS}?webid={code}&amp;onglet=situation"),
+        )
+    });
+    let overview = cic_accounts_page(&cic_accounts_table("Crédits", &loans.concat()));
+    Mock::given(path(cic::ACCOUNTS_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_string(overview))
+        .with_priority(2)
+        .expect(2)
+        .mount(&bank)
+        .await;
+    let situation = format!(
+        "<html><body>{CIC_LOGOUT}<p>Contrat n°12345 10000 000123456 11</p><table>
+        <tr><th>Capital restant dû</th><td>3&nbsp;000,00 EUR</td></tr>
+        <tr><th>Montant prochaine échéance</th><td>152,70 EUR</td></tr>
+        <tr><th>Date prochaine échéance</th><td>12/06/2028</td></tr>
+        <tr><th>Taux débiteur <span>(hors assurance)</span></th><td>2,375&nbsp;% fixe</td></tr>
+        <tr><th>Montant initial</th><td>6 000,00 EUR</td></tr>
+        <tr><th>Accordé le</th><td>24/09/2026</td></tr>
+        <tr><th>Échéances restantes</th><td>21</td></tr>
+        <tr><th>Date de fin prévisionnelle</th><td>12/02/2030</td></tr>
+        <tr><th>Compte de prélèvement</th><td>123451000000012345601</td></tr>
+        <tr><th>Assurance souscrite</th><td><a href='/private'>Assurance emprunteur associée</a></td></tr>
+        </table></body></html>"
+    );
+    for (code, response, count) in [
+        (
+            "11",
+            ResponseTemplate::new(200).set_body_string(situation),
+            2,
+        ),
+        ("12", ResponseTemplate::new(503), 1),
+        (
+            "13",
+            ResponseTemplate::new(200).set_body_string(format!(
+                "<html><body>{CIC_LOGOUT}<dl>
+            <dt>Montant du prêt</dt><dd>4 500 EUR</dd>
+            <dt>Taux débiteur (hors assurance)</dt><dd>0 % fixe</dd>
+            <dt>Frais de dossier</dt><dd>Offerts</dd></dl></body></html>"
+            )),
+            1,
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(DETAILS))
+            .and(query_param("webid", code))
+            .respond_with(response)
+            .with_priority(2)
+            .expect(count)
+            .mount(&bank)
+            .await;
+    }
+    let app = TestApp::builder()
+        .with_admin()
+        .env("CIC_BASE_URL", bank.uri())
+        .spawn()
+        .await;
+    let (client, _) = admin_client(&app).await;
+    assert_eq!(
+        client
+            .post("/api/cic/auth/initiate")
+            .json(&json!({"login":"12345678","password":"secret"}))
+            .send()
+            .await
+            .status,
+        200
+    );
+    settle(&app).await;
+    let accounts = client.get("/api/accounts").send().await.json();
+    let loans: Vec<_> = accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["type"] == "LOAN")
+        .collect();
+    assert_eq!(loans.len(), 3);
+    let account = |name: &str| {
+        *loans
+            .iter()
+            .find(|a| a["name"].as_str().unwrap().to_lowercase().contains(name))
+            .unwrap()
+    };
+    let first = account("mobilité");
+    assert_eq!(d(&first["debt"]["borrowedAmount"].to_string()), d("6000"));
+    assert_eq!(d(&first["debt"]["interestRate"].to_string()), d("0.02375"));
+    assert_eq!(first["debt"]["endDate"], "2030-02-12");
+    for key in [
+        "insuranceMonthly",
+        "startDate",
+        "monthlyPayment",
+        "fileFees",
+        "linkedAccountId",
+    ] {
+        assert!(first["debt"].get(key).is_none());
+    }
+    let detail_url = format!("/api/accounts/{}", first["id"]);
+    let details = client.get(&detail_url).send().await.json();
+    assert_eq!(
+        details["loanSituation"],
+        json!({
+            "grantedOn":"2026-09-24","nextPaymentAmount":152.7,"nextPaymentDate":"2028-06-12",
+            "remainingInstallments":21,"insuranceLinked":true
+        })
+    );
+    assert!(account("étudiant").get("debt").is_none());
+    let last = &account("travaux")["debt"];
+    for field in ["interestRate", "fileFees"] {
+        assert_eq!(d(&last[field].to_string()), Decimal::ZERO);
+    }
+    let summary = client
+        .get(&format!("{detail_url}/loan-summary"))
+        .send()
+        .await
+        .json();
+    assert_eq!(
+        d(&summary["summary"]["remainingBalance"].to_string()),
+        d("3000")
+    );
+    assert_eq!(summary["schedule"], json!([]));
+    let choices = client.get("/api/cic/selection").send().await.json();
+    assert!(!choices.to_string().contains("nextPayment"));
+    let selected = choices["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["lastDigits"] == "5611")
+        .unwrap();
+    assert_eq!(
+        client
+            .put("/api/cic/selection")
+            .json(&json!({"revision":choices["revision"],"selectedIds":[selected["id"]]}))
+            .send()
+            .await
+            .status,
+        200
+    );
+    let saved = client
+        .put(&format!("{detail_url}/debt"))
+        .json(&json!({
+            "borrowedAmount":6000,"interestRate":0,"insuranceMonthly":0,"lenderName":"Custom"
+        }))
+        .send()
+        .await;
+    assert_eq!(saved.status, 200);
+    assert_eq!(client.post("/api/cic/sync").send().await.status, 202);
+    settle(&app).await;
+    let after = client.get(&detail_url).send().await.json();
+    assert_eq!(after["debt"]["lenderName"], "Custom");
+    assert_eq!(after["debt"]["endDate"], "2030-02-12");
+    assert_eq!(d(&after["debt"]["interestRate"].to_string()), Decimal::ZERO);
+    assert_eq!(after["loanSituation"], details["loanSituation"]);
+    assert!(
+        !bank
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.url.path() == "/private")
+    );
+}
+
+#[tokio::test]
+async fn cic_sync_reads_only_consistent_contracts_and_preserves_partial_terms_without_principal() {
+    let bank = cic_bank("").await;
+    let parts = [
+        ("21", "first", "<dt>Capital restant dû</dt><dd>3 100 EUR</dd><dt>Montant initial</dt><dd>4 000 EUR</dd>"),
+        ("22", "wrong", "Contrat n°12345 10000 000123456 21<dt>Montant initial</dt><dd>4 000 EUR</dd>"),
+        ("23", "partial", "<dt>Taux débiteur (hors assurance)</dt><dd>1,85 % fixe</dd>
+            <dt>Assurance mensuelle</dt><dd>4,30 EUR</dd><dt>Date de fin prévisionnelle</dt><dd>23/04/2028</dd>"),
+        ("24", "shared", ""),
+        ("25", "shared", ""),
+        ("26", "adjustable", "<dt>Taux débiteur (hors assurance)</dt><dd>4,50 % révisable</dd>
+            <dt>TAEG</dt><dd>6,3 %</dd><dt>Assurance souscrite</dt><dd>Oui</dd>
+            <dt>Montant initial</dt><dd>6 000 EUR</dd>"),
+    ];
+    let mut rows = String::new();
+    for (code, key, fields) in parts {
+        rows.push_str(
+            &cic_account_row(
+                4,
+                &format!("FINANCEMENT {key}"),
+                &format!("10000 000123456 {code}"),
+                "-3 000,00 EUR",
+            )
+            .replace(
+                "https://www.cic.fr/fr/banque/mouvements.html?webid=0a4",
+                &format!("/fr/banque/gec9.aspx?webid={key}"),
+            ),
+        );
+        if code != "25" {
+            Mock::given(method("GET"))
+                .and(path("/fr/banque/gec9.aspx"))
+                .and(query_param("webid", key))
+                .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                    "<html><body>{CIC_LOGOUT}<dl>{fields}</dl></body></html>"
+                )))
+                .with_priority(2)
+                .expect(if key == "shared" { 0 } else { 1 })
+                .mount(&bank)
+                .await;
+        }
+    }
+    let html = cic_accounts_page(&cic_accounts_table("Crédits", &rows));
+    Mock::given(path(cic::ACCOUNTS_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_string(html))
+        .with_priority(2)
+        .expect(1)
+        .mount(&bank)
+        .await;
+    let app = TestApp::builder()
+        .with_admin()
+        .env("CREDIT_MUTUEL_BASE_URL", bank.uri())
+        .spawn()
+        .await;
+    let (client, _) = admin_client(&app).await;
+    app.create_member("reader", "password-1234").await;
+    let reader = app.login("reader", "password-1234").await;
+    let auth = client
+        .post("/api/cic/auth/initiate")
+        .json(&json!({"bank":"CREDIT_MUTUEL","login":"12345678","password":"secret"}))
+        .send()
+        .await;
+    assert_eq!(auth.status, 200);
+    settle(&app).await;
+    let accounts = client.get("/api/accounts").send().await.json();
+    let loans: Vec<_> = accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["type"] == "LOAN")
+        .collect();
+    assert_eq!(loans.len(), parts.len());
+    let before = requests_to(&bank).await;
+    for loan in loans {
+        let path = format!("/api/accounts/{}", loan["id"]);
+        assert_eq!(reader.get(&path).send().await.status, 404);
+        let detail = client.get(&path).send().await.json();
+        let name = detail["name"].as_str().unwrap().to_lowercase();
+        if name.ends_with("adjustable") {
+            assert_eq!(d(&detail["debt"]["borrowedAmount"].to_string()), d("6000"));
+            assert!(detail["debt"].get("interestRate").is_none());
+            assert!(detail["debt"].get("insuranceMonthly").is_none());
+            assert_eq!(detail["loanSituation"]["variableRate"], json!(0.045));
+            assert_eq!(detail["loanSituation"]["insuranceLinked"], true);
+        } else {
+            assert!(detail.get("debt").is_none());
+            if name.ends_with("partial") {
+                assert_eq!(
+                    detail["loanSituation"],
+                    json!({"terms":{"interestRate":0.0185,"insuranceMonthly":4.3,"endDate":"2028-04-23"}})
+                );
+            } else {
+                assert!(detail.get("loanSituation").is_none());
+            }
+        }
+    }
+    assert_eq!(requests_to(&bank).await, before);
+}
+
+#[tokio::test]
+async fn cic_loan_insurance_requires_the_direct_consultation_and_explicit_frequency() {
+    const LINK: &str = "/cmo/fr/assurances/consultation/ASSEMPR.aspx";
+    let site = cic_bank("").await;
+    let other = MockServer::start().await;
+    let native = NativeCic::with_base_urls(&site.uri(), &site.uri());
+    let auth = native
+        .call(
+            Method::POST,
+            "/initiate",
+            json!({"login":"12345678","password":"secret"}),
+        )
+        .await
+        .unwrap();
+    let payload = json!({"sessionState":auth["sessionState"],"loanScope":{"selected":["cic_loan_1000000012345605"]}});
+    let direct = |period: &str, amount: &str| {
+        format!(
+            "<tr><th>Référence de votre contrat</th><td>REF-TEST</td></tr>
+        <tr><th>Périodicité</th><td>{period}</td></tr><tr><th>Montant</th><td>{amount}</td></tr>"
+        )
+    };
+    for (href, policy, expected) in [
+        (
+            LINK.to_owned(),
+            Some(direct("Mensuelle", "7,80 EUR")),
+            json!({"monthlyPayment":107.8,"insuranceMonthly":7.8}),
+        ),
+        (
+            format!("{LINK}?webid=policy"),
+            Some(direct("Annuelle", "93,60 EUR")),
+            json!({"insuranceAnnual":93.6}),
+        ),
+        (
+            LINK.to_owned(),
+            Some(direct("Mensuelle", "0,18 %")),
+            json!({}),
+        ),
+        (
+            LINK.to_owned(),
+            Some(direct("Mensuelle", "7,80 EUR") + &direct("Mensuelle", "2,50 EUR")),
+            json!({}),
+        ),
+        (
+            LINK.to_owned(),
+            Some("<form method='post'><input name='_FID_GoContrat'></form>".into()),
+            json!({}),
+        ),
+        (format!("{}{LINK}", other.uri()), None, json!({})),
+        (format!("{LINK}?action=confirm"), None, json!({})),
+        (format!("{LINK}?webid=a&amp;webid=b"), None, json!({})),
+        ("/fr/assurances/souscrire.aspx".into(), None, json!({})),
+    ] {
+        site.reset().await;
+        let loan = cic_unnamed_loan("/fr/banque/gec9.aspx?webid=loan");
+        Mock::given(method("GET"))
+            .and(path(cic::ACCOUNTS_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_string(cic_accounts_page(&loan)))
+            .expect(1)
+            .mount(&site)
+            .await;
+        let detail = format!("<html><body>{CIC_LOGOUT}<table>
+            <tr><th>Montant accordé le 02/08/2021</th><td>12 000 EUR</td></tr>
+            <tr><th>Mensualité hors assurance</th><td>100 EUR</td></tr>
+            <tr><th>Assurance souscrite</th><td><a href='{href}'><span>Assurance emprunteur associée</span></a></td></tr>
+            </table></body></html>");
+        Mock::given(method("GET"))
+            .and(path("/fr/banque/gec9.aspx"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(detail))
+            .expect(1)
+            .mount(&site)
+            .await;
+        if let Some(fields) = policy.as_ref() {
+            let html = format!("<html><body>{CIC_LOGOUT}<table>{fields}</table></body></html>");
+            Mock::given(method("GET"))
+                .and(path(LINK))
+                .respond_with(ResponseTemplate::new(200).set_body_string(html))
+                .expect(1)
+                .mount(&site)
+                .await;
+        }
+        let data = native
+            .call(Method::POST, "/accounts/listing", payload.clone())
+            .await
+            .unwrap();
+        let row = data["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["type"] == "LOAN")
+            .unwrap();
+        let details = &row["loanSituation"];
+        assert_eq!(details["terms"]["borrowedAmount"], 12000);
+        assert_eq!(
+            details["terms"]["insuranceMonthly"],
+            expected["insuranceMonthly"]
+        );
+        assert_eq!(
+            details["terms"]["monthlyPayment"],
+            expected["monthlyPayment"]
+        );
+        assert_eq!(details["insuranceAnnual"], expected["insuranceAnnual"]);
+        assert_eq!(details["insuranceLinked"], true);
+        assert!(!data.to_string().contains("REF-TEST"));
+        assert!(!data.to_string().contains("ASSEMPR"));
+        assert_eq!(
+            requests_to(&site).await,
+            if policy.is_some() { 3 } else { 2 }
+        );
+        assert_eq!(requests_to(&other).await, 0);
+    }
 }
 
 #[test]

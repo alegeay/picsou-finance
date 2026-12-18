@@ -307,7 +307,7 @@ pub async fn viewer_response(
 ) -> AppResult<AccountResponse> {
     let share = access::share_for(&mut *conn, account, member_id).await?;
     let pref = display_prefs::find_by_member_and_account(&mut *conn, member_id, account.id).await?;
-    Ok(to_response(
+    let mut response = to_response(
         &mut *conn,
         &*state.ledger.prices,
         account,
@@ -316,7 +316,17 @@ pub async fn viewer_response(
         state.clock.today(),
     )
     .await?
-    .with_display_prefs(pref.as_ref()))
+    .with_display_prefs(pref.as_ref());
+    response.loan_situation = crate::connectors::cic::loan_situation(
+        state,
+        conn,
+        account,
+        member_id,
+        share,
+        response.debt.is_some(),
+    )
+    .await?;
+    Ok(response)
 }
 
 pub async fn find_all(

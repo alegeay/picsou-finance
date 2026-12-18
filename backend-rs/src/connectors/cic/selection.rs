@@ -24,7 +24,7 @@ use crate::http::rate_limit::policies;
 use crate::ledger::accounts;
 use crate::ledger::model::{Account, AccountType};
 use crate::ledger::providers::{CIC_LOAN_PREFIX, is_cic_loan};
-use crate::native_sidecars::cic::LoanTerms;
+use crate::native_sidecars::cic::{LoanScope, LoanSituation, LoanTerms, multiple_holders};
 use crate::native_sidecars::is_native_url;
 use serde_json::Map;
 
@@ -34,6 +34,8 @@ struct Choice {
     external_id: String,
     name: String,
     holder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    situation: Option<LoanSituation>,
     // Optional local grouping, never an assertion of legal ownership or sync consent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     payment_account_id: Option<String>,
@@ -71,6 +73,17 @@ impl Catalog {
         site: Site,
         imported: &[Account],
     ) -> AppResult<Self> {
+        let mut catalog = Self::stored(state, conn, member_id, site).await?;
+        catalog.populate(conn, member_id, imported).await?;
+        Ok(catalog)
+    }
+
+    async fn stored(
+        state: &AppState,
+        conn: &mut DbHandle<'_>,
+        member_id: i64,
+        site: Site,
+    ) -> AppResult<Self> {
         let encrypted: Option<String> = db::query_scalar(
             "SELECT encrypted_selection FROM cic_account_selection WHERE member_id = $1 AND bank = $2",
         )
@@ -79,20 +92,27 @@ impl Catalog {
         .fetch_optional(&mut *conn)
         .await?;
         // Never fail open to importing every account on an unreadable preference.
-        let mut catalog: Self = match encrypted {
+        match encrypted {
             Some(data) => serde_json::from_str(&state.crypto.decrypt(&data)?)
-                .map_err(|_| AppError::internal("Unreadable CIC account selection"))?,
-            None => Self::default(),
-        };
-        catalog.deleted =
+                .map_err(|_| AppError::internal("Unreadable CIC account selection")),
+            None => Ok(Self::default()),
+        }
+    }
+
+    async fn populate(
+        &mut self,
+        conn: &mut DbHandle<'_>,
+        member_id: i64,
+        imported: &[Account],
+    ) -> AppResult<()> {
+        self.deleted =
             accounts::soft_deleted_external_ids(&mut *conn, member_id, EXTERNAL_ID_PREFIX)
                 .await?
                 .into_iter()
                 .map(|(id, _)| id)
                 .collect();
-        catalog
-            .accounts
-            .retain(|a| !catalog.deleted.contains(&a.external_id));
+        self.accounts
+            .retain(|a| !self.deleted.contains(&a.external_id));
         // Offer accounts imported before this feature even while the bank is offline.
         for account in imported.iter().filter(|a| !a.is_manual) {
             let Some(id) = account
@@ -102,12 +122,13 @@ impl Catalog {
             else {
                 continue;
             };
-            if !catalog.accounts.iter().any(|a| a.external_id == *id) {
-                catalog.accounts.push(Choice {
+            if !self.accounts.iter().any(|a| a.external_id == *id) {
+                self.accounts.push(Choice {
                     id: account.id.to_string(),
                     external_id: id.clone(),
                     name: account.name.clone(),
                     holder: None,
+                    situation: None,
                     payment_account_id: None,
                     kind: account.account_type,
                     selected: true,
@@ -115,8 +136,36 @@ impl Catalog {
                 });
             }
         }
-        catalog.prune_links();
-        Ok(catalog)
+        self.prune_links();
+        Ok(())
+    }
+
+    pub(super) async fn loan_scope(
+        state: &AppState,
+        member_id: i64,
+        site: Site,
+    ) -> AppResult<LoanScope> {
+        let mut conn = state.db.pool_handle();
+        let imported =
+            accounts::find_all_by_member_and_provider(&mut conn, member_id, site.provider())
+                .await?;
+        let catalog = Self::load(state, &mut conn, member_id, site, &imported).await?;
+        let selected = catalog
+            .accounts
+            .into_iter()
+            .filter(|a| a.selected && a.kind == AccountType::Loan)
+            .map(|a| a.external_id)
+            .collect();
+        Ok(LoanScope {
+            selected,
+            automatic_except: (!catalog.restricted).then(|| {
+                catalog
+                    .deleted
+                    .into_iter()
+                    .filter(|id| id.starts_with(CIC_LOAN_PREFIX))
+                    .collect()
+            }),
+        })
     }
 
     fn prune_links(&mut self) {
@@ -169,14 +218,10 @@ impl Catalog {
                     .any(|a| a.external_id == row.external_id)
         });
         self.loans_incomplete = fetched.loans_incomplete;
-        let holders: HashSet<_> = fetched
-            .accounts
-            .iter()
-            .map(|a| a.holder.as_deref().map(str::to_uppercase))
-            .collect();
+        let delegated = multiple_holders(fetched.accounts.iter().map(|a| a.holder.as_deref()));
         // Never guess whose accounts are personal on a delegated login. Previously
         // imported accounts retain their selection until the member changes it.
-        if !self.restricted && holders.len() > 1 {
+        if !self.restricted && delegated {
             self.restricted = true;
             self.needs_review = true;
         }
@@ -194,6 +239,9 @@ impl Catalog {
                 row.holder.clone_from(&data.holder);
                 row.name.clone_from(&data.name);
                 row.kind = data.account_type;
+                if row.selected {
+                    row.situation.clone_from(&data.loan_situation);
+                }
                 continue;
             }
             self.needs_review |= self.restricted;
@@ -202,6 +250,7 @@ impl Catalog {
                 external_id: data.external_id.clone(),
                 name: data.name.clone(),
                 holder: data.holder.clone(),
+                situation: data.loan_situation.clone().filter(|_| !self.restricted),
                 payment_account_id: None,
                 kind: data.account_type,
                 selected: !self.restricted,
@@ -392,6 +441,55 @@ impl Current {
             accounts,
         }
     }
+}
+
+/// A local read only, including while disconnected. Never expose a second
+/// member's catalogue, a paused loan, or a stale next payment on a closed loan.
+pub(crate) async fn loan_situation(
+    state: &AppState,
+    conn: &mut DbHandle<'_>,
+    account: &Account,
+    member: i64,
+    share: rust_decimal::Decimal,
+    has_debt: bool,
+) -> AppResult<Option<LoanSituation>> {
+    if member != account.member_id || !is_cic_loan(account) || account.currency != "EUR" {
+        return Ok(None);
+    }
+    let site = if account.provider.as_deref() == Some(Site::Cic.provider()) {
+        Site::Cic
+    } else {
+        Site::CreditMutuel
+    };
+    let catalog = Catalog::stored(state, conn, member, site).await?;
+    let Some(mut data) = catalog
+        .accounts
+        .into_iter()
+        .find(|a| {
+            a.selected
+                && a.kind == AccountType::Loan
+                && Some(&a.external_id) == account.external_account_id.as_ref()
+        })
+        .and_then(|a| a.situation)
+    else {
+        return Ok(None);
+    };
+    // Persisted debt takes precedence. Partial terms without initial capital
+    // are still useful and must never manufacture a principal in the ledger.
+    if has_debt {
+        data.terms = LoanTerms::default();
+    }
+    if account.current_balance.is_zero() {
+        data.next_payment_date = None;
+        data.next_payment_amount = None;
+        data.remaining_installments = None;
+    }
+    // The next debit is a summary figure. Like the debt form, partial
+    // contract terms describe the full loan before any ownership split.
+    data.next_payment_amount = data
+        .next_payment_amount
+        .map(|v| crate::ledger::access::weigh(v, share));
+    Ok(data.non_empty())
 }
 
 pub(super) async fn get(

@@ -32,9 +32,18 @@ static PRINCIPAL: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .expect("static regex")
 });
+static REVOLVING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:RESERVE|RENOUVELABLE|ALLURE LIBRE)\b").expect("static regex")
+});
+
+// "Solde" alone can mean available credit on a revolving facility.
+fn explicit_debt(label: &str) -> bool {
+    PRINCIPAL.is_match(label) && (!label.starts_with("SOLDE") || label.starts_with("SOLDE RESTANT"))
+}
+
 static OTHER_FIGURE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"\b(?:MENSUALITES?|ECHEANCES?|DISPONIBLES?|PLAFOND|RESERVE|RENOUVELABLE|ALLURE LIBRE|",
+        r"\b(?:MENSUALITES?|ECHEANCES?|DISPONIBLES?|PLAFOND|",
         r"(?:CAPITAL|MONTANT) (?:INITIAL|EMPRUNTE|ACCORDE|AUTORISE|FINANCE|DEBLOQUE|VERSE|DU (?:PRET|CREDIT)))\b"
     )).expect("static regex")
 });
@@ -42,6 +51,7 @@ static OTHER_FIGURE: LazyLock<Regex> = LazyLock::new(|| {
 struct Cell<'a> {
     balance: bool,
     principal: Option<bool>,
+    explicit_debt: bool,
     content: &'a str,
     start: usize,
     span: usize,
@@ -78,12 +88,14 @@ fn cells(row: &str) -> Option<Vec<Cell<'_>>> {
             return None;
         }
         // Mobile layouts can put the column name on each individual cell.
-        let mut labels = ["data-label", "data-title", "aria-label", "title"]
+        let labels = ["data-label", "data-title", "aria-label", "title"]
             .into_iter()
             .filter_map(|key| fields.get(key))
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-            .map(|s| PRINCIPAL.is_match(&fold_upper(s)));
+            .map(fold_upper);
+        let explicit_debt = labels.clone().any(|label| explicit_debt(&label));
+        let mut labels = labels.map(|label| PRINCIPAL.is_match(&label));
         let principal = labels
             .next()
             .map(|first| first && labels.all(|label| label));
@@ -92,6 +104,7 @@ fn cells(row: &str) -> Option<Vec<Cell<'_>>> {
                 .iter()
                 .any(|name| name == "ei_sdsf_solde"),
             principal,
+            explicit_debt,
             content: c.get(3)?.as_str(),
             start,
             span,
@@ -139,8 +152,14 @@ pub(super) fn labelled_header(row: &str) -> bool {
 // A one-cell heading can describe that balance, never several amounts.
 #[derive(Clone, Copy)]
 pub(super) enum Layout {
-    Single,
-    Column { start: usize, width: usize },
+    Single {
+        explicit: bool,
+    },
+    Column {
+        start: usize,
+        width: usize,
+        explicit: bool,
+    },
     Ambiguous,
 }
 
@@ -163,7 +182,7 @@ impl Layout {
             });
         let Some(row) = headers.next() else {
             return if head.is_none() {
-                Self::Single
+                Self::Single { explicit: false }
             } else {
                 Self::Ambiguous
             };
@@ -184,17 +203,20 @@ impl Layout {
         {
             return Self::Ambiguous;
         }
+        let explicit = explicit_debt(&fold_upper(&text_of(column.content)));
         if columns.len() == 1 {
-            return Self::Single;
+            return Self::Single { explicit };
         }
         Self::Column {
+            explicit,
             start: column.start,
             width: columns.iter().map(|c| c.span).sum(),
         }
     }
 
     pub(super) fn amount(self, row: &str, title: &str) -> Option<Decimal> {
-        if OTHER_FIGURE.is_match(&fold_upper(title)) {
+        let title = fold_upper(title);
+        if OTHER_FIGURE.is_match(&title) {
             return None;
         }
         let fields = cells(row)?;
@@ -203,19 +225,30 @@ impl Layout {
         if labelled.next().is_some() {
             return None;
         }
-        let cell = match self {
+        let (cell, explicit) = match self {
             Self::Ambiguous => return None,
-            Self::Column { start, width } => {
+            Self::Column {
+                start,
+                width,
+                explicit,
+            } => {
                 if fields.iter().map(|c| c.span).sum::<usize>() != width
                     || local.is_some_and(|c| c.start != start)
                 {
                     return None;
                 }
-                fields.iter().find(|c| c.start == start && c.span == 1)?
+                (
+                    fields.iter().find(|c| c.start == start && c.span == 1)?,
+                    explicit,
+                )
             }
-            Self::Single => local.or_else(|| compact_balance(&fields, row))?,
+            Self::Single { explicit } => {
+                (local.or_else(|| compact_balance(&fields, row))?, explicit)
+            }
         };
-        if cell.principal == Some(false) {
+        if cell.principal == Some(false)
+            || (REVOLVING.is_match(&title) && !explicit && !cell.explicit_debt)
+        {
             return None;
         }
         let text = text_of(cell.content);

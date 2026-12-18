@@ -69,15 +69,35 @@ pub(super) async fn lookup(
     let Some(href) = href else {
         return Ok(no_match);
     };
-    let base = euro.base_url().join(ACCOUNTS_PATH).map_err(|_| invalid())?;
-    let Ok(url) = euro.same_origin(&base, &href) else {
+    let Some(url) = consultation_url(euro, &href) else {
         return Ok(no_match);
     };
-    if !DETAIL_PATH.is_match(url.path()) || !consultation_query(&url) || url.fragment().is_some() {
+    let page = consultation(euro, &client, url).await?;
+    if !matches_contract(&page, &req.loan_id) {
         return Ok(no_match);
     }
+    Ok(match detail {
+        Detail::Payer => {
+            json!({"paymentAccount":payment_account(&page, &accounts, &req.loan_id)})
+        }
+        Detail::Terms => json!(super::loan_terms(&page)),
+    })
+}
+
+pub(super) fn consultation_url(euro: &EuroInfoClient, href: &str) -> Option<url::Url> {
+    let base = euro.base_url().join(ACCOUNTS_PATH).ok()?;
+    let url = euro.same_origin(&base, href).ok()?;
+    (DETAIL_PATH.is_match(url.path()) && consultation_query(&url) && url.fragment().is_none())
+        .then_some(url)
+}
+
+pub(super) async fn consultation(
+    euro: &EuroInfoClient,
+    client: &reqwest::Client,
+    url: url::Url,
+) -> Result<String, NativeSidecarError> {
     // A redirect, authentication challenge or partial document is never evidence.
-    let page = euro.get_url(&client, url).await?;
+    let page = euro.get_url(client, url).await?;
     if page.status != StatusCode::OK
         || !euro.is_logged_in(&page)
         || !DOCUMENT_END_RE.is_match(&page.text)
@@ -87,11 +107,22 @@ pub(super) async fn lookup(
             "UPSTREAM_UNAVAILABLE",
         ));
     }
-    Ok(match detail {
-        Detail::Payer => {
-            json!({"paymentAccount":payment_account(&page.text, &accounts, &req.loan_id)})
-        }
-        Detail::Terms => json!(super::loan_terms(&page.text)),
+    Ok(page.text)
+}
+
+// Some pages prefix the overview number with the five-digit bank code.
+// Compare the full identity when a contract number is displayed. The
+// recipient's current account on the same page is never the contract.
+static CONTRACT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bCONTRAT (?:N[°O]|NUMERO) *:? *([0-9X*]+(?:[ -][0-9X*]+)*)")
+        .expect("static regex")
+});
+
+pub(super) fn matches_contract(page: &str, id: &str) -> bool {
+    let text = fold_upper(&text_of(&visible_html(page)));
+    CONTRACT.captures_iter(&text).all(|c| {
+        let number = c[1].replace([' ', '-'], "");
+        number == id || reference(&number).as_deref() == Some(id)
     })
 }
 
@@ -116,14 +147,31 @@ fn consultation_query(url: &url::Url) -> bool {
         match key.to_ascii_lowercase().as_str() {
             "webid" | "rib" if !has_account && !value.trim().is_empty() => has_account = true,
             "tab" | "onglet"
-                if matches!(value.to_ascii_lowercase().as_str(), "detail" | "details") => {}
+                if matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "detail" | "details" | "situation"
+                ) => {}
             _ => return false,
         }
     }
     has_account
 }
 
-fn title_link(row: &str) -> Option<String> {
+pub(super) fn insurance_link(cell: &str) -> Option<String> {
+    let mut anchors = ANCHOR.captures_iter(cell);
+    let link = anchors.next()?;
+    if anchors.next().is_some()
+        || !matches!(
+            fold_upper(&text_of(&link[2])).as_str(),
+            "ASSURANCE EMPRUNTEUR ASSOCIEE" | "ASSURANCE EMPRUNTEUR"
+        )
+    {
+        return None;
+    }
+    parse_attrs(&link[1]).remove("href")
+}
+
+pub(super) fn title_link(row: &str) -> Option<String> {
     let title = TITLE_RE.find(row)?;
     // The title can wrap the anchor or be inside it. Ignore neighbouring links.
     let mut candidates = ANCHOR.captures_iter(row).filter(|c| {

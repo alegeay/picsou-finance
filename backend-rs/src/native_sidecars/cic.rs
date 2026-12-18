@@ -32,11 +32,13 @@ use super::euro_info::{
 };
 use super::{NativeSidecar, NativeSidecarError};
 
+mod loan_sync;
 mod principal;
 mod repayment;
 mod terms;
+pub(crate) use loan_sync::{LoanScope, multiple_holders};
 pub use repayment::payment_account;
-pub use terms::{LoanTerms, loan_terms};
+pub use terms::{LoanSituation, LoanTerms, loan_terms};
 
 pub const DEFAULT_BASE_URL: &str = "https://www.cic.fr";
 pub const CREDIT_MUTUEL_BASE_URL: &str = "https://www.creditmutuel.fr";
@@ -138,7 +140,9 @@ impl NativeCic {
         &self,
         euro: &EuroInfoClient,
         body: Value,
+        scope: Option<LoanScope>,
     ) -> Result<AccountsResponse, NativeSidecarError> {
+        let started = tokio::time::Instant::now();
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Req {
@@ -158,7 +162,13 @@ impl NativeCic {
         jar.restore_json(&req.session_state, "INVALID_DATA")?;
 
         let page = euro.fetch_page(&client, ACCOUNTS_PATH, "Accounts").await?;
-        let (parsed, skipped, categories) = parse_accounts_listing(&page).map_err(|e| {
+        let mut links = loan_sync::Links::default();
+        let (parsed, skipped, categories) = parse_listing(&page, |loan, row| {
+            if scope.is_some() {
+                links.observe(euro, loan, row);
+            }
+        })
+        .map_err(|e| {
             tracing::warn!("{site} accounts rejected (code={}): {}", e.code, e.message);
             UpstreamError::new(e.code, e.message).into_sidecar_error()
         })?;
@@ -201,9 +211,15 @@ impl NativeCic {
                 account_type: a.account_type,
                 balance_eur: a.balance_eur,
                 snapshot_complete: true,
+                loan_situation: None,
             });
         }
 
+        if let Some(scope) = scope {
+            links
+                .enrich(scope, &mut accounts, euro, &client, started)
+                .await;
+        }
         Ok(AccountsResponse {
             accounts,
             categories_read: categories,
@@ -246,11 +262,19 @@ impl NativeSidecar for NativeCic {
             }
             "/accounts/loan-terms" => repayment::lookup(euro, body, repayment::Detail::Terms).await,
             "/accounts" => {
-                let listing = self.read_accounts(euro, body).await?;
+                let listing = self.read_accounts(euro, body, None).await?;
                 Ok(serde_json::to_value(listing.accounts).expect("serialize CIC accounts"))
             }
             _ => {
-                let listing = self.read_accounts(euro, body).await?;
+                let scope = body
+                    .as_object_mut()
+                    .and_then(|b| b.remove("loanScope"))
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|_| {
+                        NativeSidecarError::new(StatusCode::BAD_REQUEST, "INVALID_DATA")
+                    })?;
+                let listing = self.read_accounts(euro, body, scope).await?;
                 Ok(serde_json::to_value(listing).expect("serialize CIC listing"))
             }
         }
@@ -270,6 +294,8 @@ pub struct AccountPayload {
     pub account_type: &'static str,
     pub balance_eur: Decimal,
     pub snapshot_complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loan_situation: Option<LoanSituation>,
 }
 
 #[derive(Debug, Clone, Serialize)]

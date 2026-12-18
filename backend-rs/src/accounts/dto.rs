@@ -72,6 +72,8 @@ pub struct AccountResponse {
     /// Bank-reported principal takes precedence over an estimated amortisation schedule.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub is_cic_loan: bool,
+    /// Optional bank observations on the owner's individual loan page.
+    pub loan_situation: Option<crate::native_sidecars::cic::LoanSituation>,
     /// True when the member can switch this synced Enable Banking cash-ledger account to manual
     /// management (#560); omitted when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -121,6 +123,7 @@ impl AccountResponse {
             tracked_ticker: None,
             is_insurer_contract: crate::ledger::providers::is_insurer_contract(a),
             is_cic_loan: crate::ledger::providers::is_cic_loan(a),
+            loan_situation: None,
             can_take_over: a.can_be_taken_over(),
             dashboard_pinned: false,
         }

@@ -1,4 +1,4 @@
-//! CicController and CicSyncService (track T6): CIC deposits and loans, balances only.
+//! CicController and CicSyncService (track T6): CIC deposits, loan balances and optional loan terms.
 //! The typed login is stored encrypted: a sync whose session expired logs in again with it,
 //! replaying the previous session for its remembered-device cookie, and the saver can reconnect
 //! from it without typing it again.
@@ -47,7 +47,11 @@ use crate::ledger::sync_values::{clean, limit};
 use crate::ledger::valuation::{self, SnapshotContext};
 use crate::routes::Routes;
 
+mod loan;
 mod selection;
+use crate::native_sidecars::cic::LoanSituation;
+use crate::native_sidecars::is_native_url;
+pub(crate) use selection::loan_situation;
 
 const BANK: SidecarBank = SidecarBank::Cic;
 const EXTERNAL_ID_PREFIX: &str = "cic_";
@@ -640,6 +644,7 @@ struct AccountData {
     account_type: Option<AccountType>,
     balance_eur: Option<Decimal>,
     snapshot_complete: Option<bool>,
+    loan_situation: Option<Value>,
 }
 
 /// The accounts, and the in-scope tables the page carried (CHECKING, SAVINGS, LOAN), an empty one
@@ -652,10 +657,19 @@ struct Listing {
 
 /// /accounts/listing, or the bare /accounts list of an older sidecar, which answers 404 for the
 /// unknown route.
-async fn fetch_accounts(state: &AppState, plain_state: &str, site: Site) -> JobResult<Listing> {
+async fn fetch_accounts(
+    state: &AppState,
+    member_id: i64,
+    plain_state: &str,
+    site: Site,
+) -> JobResult<Listing> {
     let client = client(state);
     let mut body = Map::new();
     body.insert("sessionState".into(), plain_state.into());
+    if is_native_url(state.connectors.base_url(BANK.service_name())) {
+        let scope = selection::Catalog::loan_scope(state, member_id, site).await?;
+        body.insert("loanScope".into(), serde_json::json!(scope));
+    }
     site.tag(&mut body);
     let body = Value::Object(body);
     let response = client
@@ -775,7 +789,7 @@ async fn reauthenticate_and_fetch(
         "CIC re-logged in with stored credentials (member={})",
         job.member_id
     );
-    fetch_accounts(state, &new_state, credentials.site).await
+    fetch_accounts(state, job.member_id, &new_state, credentials.site).await
 }
 
 /// What the running sync's session says about its login: the site its accounts are read from,
@@ -797,6 +811,7 @@ async fn login_of(state: &AppState, job: &SyncJob) -> JobResult<(Site, Option<Cr
 }
 
 pub struct PreparedAccount {
+    loan_situation: Option<LoanSituation>,
     holder: Option<String>,
     external_id: String,
     name: String,
@@ -831,7 +846,10 @@ fn stable_external_id(raw: Option<&str>) -> Result<String, SyncError> {
 }
 
 /// A partial read is refused whole rather than merged.
-fn prepare_accounts(fetched: Vec<AccountData>) -> Result<Vec<PreparedAccount>, SyncError> {
+fn prepare_accounts(
+    fetched: Vec<AccountData>,
+    native: bool,
+) -> Result<Vec<PreparedAccount>, SyncError> {
     if fetched.is_empty() {
         return Err(error(SidecarErrorCode::PortfolioIncomplete, NO_ACCOUNT));
     }
@@ -865,6 +883,14 @@ fn prepare_accounts(fetched: Vec<AccountData>) -> Result<Vec<PreparedAccount>, S
             ));
         };
         prepared.push(PreparedAccount {
+            loan_situation: account
+                .loan_situation
+                .filter(|_| {
+                    native
+                        && account_type == AccountType::Loan
+                        && external_id.starts_with(providers::CIC_LOAN_PREFIX)
+                })
+                .and_then(|v| serde_json::from_value(v).ok()),
             external_id,
             name: limit(account.name.as_deref(), 100, "CIC"),
             holder: account
@@ -921,7 +947,9 @@ impl SyncStrategy for Strategy {
     async fn fetch(&self, state: &AppState, job: &SyncJob) -> JobResult<Fetched> {
         let (site, credentials) = login_of(state, job).await?;
         let listing = match job
-            .read_snapshot(state, || fetch_accounts(state, &job.plain_state, site))
+            .read_snapshot(state, || {
+                fetch_accounts(state, job.member_id, &job.plain_state, site)
+            })
             .await
         {
             Ok(listing) => listing,
@@ -933,7 +961,10 @@ impl SyncStrategy for Strategy {
             Err(e) => return Err(e),
         };
         Ok(Fetched {
-            accounts: prepare_accounts(listing.accounts)?,
+            accounts: prepare_accounts(
+                listing.accounts,
+                is_native_url(state.connectors.base_url(BANK.service_name())),
+            )?,
             categories_read: listing.categories_read,
             site,
             loans_incomplete: listing.loans_incomplete,
@@ -1066,6 +1097,9 @@ async fn upsert_account(
             accounts::insert(&mut *conn, &draft, ctx.now).await?
         }
     };
+    if let Some(situation) = &data.loan_situation {
+        loan::complete(conn, ctx, &saved, &situation.terms).await?;
+    }
     valuation::upsert_snapshot(conn, ctx, &saved, data.balance_eur, ctx.today).await?;
     Ok(())
 }
