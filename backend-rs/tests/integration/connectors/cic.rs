@@ -1469,6 +1469,78 @@ async fn credit_mutuel_waits_for_a_choice_when_several_holders_share_the_login()
 }
 
 #[tokio::test]
+async fn cic_loan_payment_links_are_reversible_without_activating_the_payer_or_triggering_a_sync() {
+    let bank = MockServer::start().await;
+    let app = app_with_sidecar(URL, &bank).await;
+    let (client, id) = admin(&app).await;
+    store_with_credentials(&app, id, "state").await;
+    let accounts = vec![
+        held_account("1234567801", "Sam Test", "CHECKING", "42"),
+        held_account("1234567802", "Lou Test", "LIVRET_A", "32"),
+        account("loan_1234567803", "LOAN", "250"),
+        held_account("loan_1234567804", "Lou Test", "LOAN", "85"),
+    ];
+    answer(
+        &bank,
+        "/accounts/listing",
+        listing(accounts.clone(), &["CHECKING", "SAVINGS", "LOAN"]),
+    )
+    .await;
+    assert_eq!(client.post("/api/cic/sync").send().await.status, 202);
+    settle(&app).await;
+    let before = selection(&client).await;
+    assert_eq!(before["canFindPaymentAccount"], false);
+    let key = |i: usize| before["accounts"][i]["id"].as_str().unwrap();
+    let post = |revision: &Value, loan: &str, payment: Value| json!({"revision":revision,"selectedIds":[],"paymentAccounts":{(loan):payment}});
+    for (loan, pay) in [
+        ("other", key(0)),
+        (key(2), "other"),
+        (key(2), key(1)),
+        (key(2), key(2)),
+        (key(3), key(0)),
+        (key(0), key(1)),
+    ] {
+        let change = post(&before["revision"], loan, json!(pay));
+        assert_eq!(client.put(SELECTION).json(&change).send().await.status, 400);
+    }
+    assert_eq!(selection(&client).await, before);
+    let change = post(&before["revision"], key(2), json!(key(0)));
+    let linked = client.put(SELECTION).json(&change).send().await.json();
+    assert_eq!(linked["accounts"][2]["paymentAccountId"], key(0));
+    assert_eq!(choose(&client, &linked, &[]).await, 200);
+    let still_linked = selection(&client).await;
+    assert_eq!(still_linked["accounts"][2]["paymentAccountId"], key(0));
+    let clear = post(&still_linked["revision"], key(2), Value::Null);
+    assert_eq!(client.put(SELECTION).json(&clear).send().await.status, 200);
+    assert!(
+        selection(&client).await["accounts"][2]
+            .get("paymentAccountId")
+            .is_none()
+    );
+    assert!(balances(&app).await.is_empty());
+    assert_eq!(bank.received_requests().await.unwrap().len(), 1);
+
+    // A real borrower returned later takes priority over a previously selected payer.
+    let change = post(&selection(&client).await["revision"], key(2), json!(key(0)));
+    assert_eq!(client.put(SELECTION).json(&change).send().await.status, 200);
+    bank.reset().await;
+    let mut named = accounts;
+    named[2]["holder"] = json!("Lou Test");
+    answer(
+        &bank,
+        "/accounts/listing",
+        listing(named, &["CHECKING", "SAVINGS", "LOAN"]),
+    )
+    .await;
+    assert_eq!(client.post("/api/cic/sync").send().await.status, 202);
+    settle(&app).await;
+    let latest = selection(&client).await;
+    assert_eq!(latest["accounts"][2]["holder"], "Lou Test");
+    assert!(latest["accounts"][2].get("paymentAccountId").is_none());
+    assert!(balances(&app).await.is_empty());
+}
+
+#[tokio::test]
 async fn a_paused_account_is_hidden_and_keeps_its_balance_and_history_until_resumed() {
     let bank = MockServer::start().await;
     let app = app_with_sidecar(URL, &bank).await;

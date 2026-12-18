@@ -16,8 +16,8 @@ pause previously imported accounts using their names and last four digits. The n
 successful sync adds any available holder labels and discovers loans.
 
 - Each named holder has a checkbox that selects or clears their group. Members can
-  then choose individual accounts. A missing or ambiguous holder leaves only individual
-  choices. Privacy mode masks holder names, account names and digits.
+  then choose individual accounts. Accounts with no known holder start ungrouped.
+  Privacy mode masks holder names, account names and digits, including repayment choices.
 - On a first read with several holder labels, new accounts wait for review. A mixture
   of named and unnamed rows also requires review. Previously imported accounts stay
   selected until the member changes them. A single group syncs automatically until the
@@ -32,19 +32,44 @@ successful sync adds any available holder labels and discovers loans.
   **Save and sync** explicitly requests a fresh overview after saving. Otherwise the
   balance arrives on the next successful sync.
 
+### Loans without a named borrower
+
+For each such loan, choose a **Repayment account** from the member's known current
+accounts. This also works offline. **Look up at bank** asks the native connector for
+a suggestion using the active session. It reads a fresh overview and opens only the
+chosen loan's consultation link on the same bank. The link must identify a single
+account (`webid` or `rib`) on an allowed path. It never submits a form or starts a new login. Ordinary and scheduled syncs do not open loan details.
+
+The reader checks the full branch and account number in an explicitly labelled debit
+field, RIB or French IBAN. It validates check digits when supplied. A masked number,
+conflicting references, a savings account or an unavailable page leave the choice
+unchanged. The last four digits are display hints only. The bank's detail URL and
+repayment reference stay in memory for this request.
+
+Review the proposal and save. Picsou groups the loan with the payer's accounts.
+The payer may differ from the borrower. Linking leaves all checkboxes and balances
+as they were. Clear the link by choosing **Not specified**. A bank-provided borrower
+takes precedence if one appears later. A removed or ineligible payer clears the link.
+
 ### Storage and API
 
 `GET /api/cic/selection` returns the current member's choices for the connected site,
-a revision, and the `needsReview`, `restricted` and `loansIncomplete` flags. The response
-uses local choice IDs and account suffixes. It omits balances and bank IDs.
-`PUT /api/cic/selection` accepts `{revision, selectedIds}`. An empty list pauses all
+a revision, and the `needsReview`, `restricted`, `loansIncomplete` and `canFindPaymentAccount`
+flags. The response uses local choice IDs and account suffixes. It omits balances and
+bank IDs. `POST /api/cic/loan-payment-account` takes `{revision, loanId}` and returns
+`{paymentAccountId}` with a local ID or `null`. The server verifies the revision both
+before and after the lookup. It accepts no client-provided bank link.
+
+`PUT /api/cic/selection` accepts `{revision, selectedIds}` plus an optional `paymentAccounts`
+map from loan choice ID to current account choice ID. Unmentioned links are preserved.
+A `null` entry removes one link. An empty list of selected IDs pauses all
 accounts. A stale revision returns 409. Unknown or repeated IDs return 400.
 Both writes and sync commits take the session lock, so a change made during the
 bank request applies to that import. Changing bank or member cannot transfer a choice.
 
 PostgreSQL V173 and SQLite V20 add `cic_account_selection`, keyed by member and bank.
 Its encrypted catalogue holds account identities, display labels, consent, prior
-visibility and review state. Balances stay in the ledger. The catalogue survives
+visibility, review state and optional repayment links. Balances stay in the ledger. The catalogue survives
 session renewal and disconnection. A corrupt catalogue fails the import. Soft-deleted
 accounts stay excluded. Proposed accounts disappear if a complete listing for their
 category no longer includes them.
@@ -209,7 +234,7 @@ login says which site it is for.
   unreadable: nothing is sent, and a sync of that session fails with `SESSION_EXPIRED`. A session
   without stored credentials reads as CIC. A login at one site does not replay the session stored
   for the other.
-- **Site selection** applies to `/initiate`, `/complete` and `/accounts/listing`.
+- **Site selection** applies to `/initiate`, `/complete`, `/accounts/listing` and `/accounts/loan-payment`.
   Requests for Crédit Mutuel include `bank: "CREDIT_MUTUEL"`. CIC requests omit `bank`.
   Each site has a separate client and pending second factors. A confirmation started at one site
   cannot be completed at the other. Tests override the hosts with `CIC_BASE_URL` and
@@ -294,13 +319,15 @@ two in Settings → Accounts.
   devices, renewal of a Python-format session and scheduled reuse the next day.
   Both simulated banks include a loan between the checking and savings tables. The tests
   also cover incomplete pages, ambiguous loan tables, hidden markup, unknown balances
-  and privacy of parser errors.
+  and privacy of parser errors. Repayment tests cover identical suffixes, bad check
+  digits, hidden or damaged markup, off-site links, redirects and stale revisions.
 - `backend-rs/tests/integration/connectors/cic.rs` uses an explicit HTTP override.
   It covers legacy listing fallback, category-aware closure, failed imports, login
   quotas, member isolation, session revocation, expired revisions, visibility restoration,
   unreadable preferences and a selection changed during a bank request.
 - `frontend/src/pages/sync/CicTab.test.tsx` covers group and individual choices,
   privacy mode, errors, a stale revision and the explicit sync after opting in.
+  It also checks manual and suggested payment links and cancellation offline.
 - `backend-rs/tests/integration/admin.rs` checks that a native CIC session causes
   no missing-container alert. A custom HTTP sidecar still needs a `/health` endpoint
   reporting the `sidecar-python` base.

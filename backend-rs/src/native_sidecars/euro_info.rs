@@ -70,7 +70,7 @@ pub struct Form {
     pub buttons: HashMap<String, String>,
 }
 
-fn parse_attrs(raw: &str) -> HashMap<String, String> {
+pub(super) fn parse_attrs(raw: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for cap in ATTR_RE.captures_iter(raw) {
         let name = cap["name"].to_ascii_lowercase();

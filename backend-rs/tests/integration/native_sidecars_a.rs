@@ -2425,6 +2425,326 @@ async fn a_second_factor_started_at_one_site_cannot_be_completed_at_the_other() 
     assert!(done["sessionState"].is_string());
 }
 
+fn cic_unnamed_loan(href: &str) -> String {
+    cic_loans_table()
+        .replace(
+            "https://www.cic.fr/fr/banque/mouvements.html?webid=0a4",
+            href,
+        )
+        .replace(r#"<span class="_c1 nowrap _c1">M JOHN DOE</span>"#, "")
+}
+
+async fn loan_page(bank: &MockServer, href: &str) {
+    // Two current accounts end with the same four digits. The full reference matters.
+    let other = cic_account_row(8, "COMPTE COURANT", "20000 000123456 01", "+500,00 EUR")
+        .replace("M JOHN DOE", "Mme Camille Exemple");
+    let page = cic_accounts_page(&cic_unnamed_loan(href)).replacen(
+        "</tbody>",
+        &format!("{other}</tbody>"),
+        1,
+    );
+    Mock::given(path(cic::ACCOUNTS_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_string(page))
+        .with_priority(2)
+        .mount(bank)
+        .await;
+}
+
+#[tokio::test]
+async fn credit_mutuel_loan_payment_lookup_is_explicit_scoped_and_only_returns_a_local_choice() {
+    let bank = cic_bank("").await;
+    let other_bank = cic_bank("").await;
+    const DETAILS: &str = "/fr/banque/gec9.aspx";
+    const LOOKUP: &str = "/api/cic/loan-payment-account";
+    const SELECTION: &str = "/api/cic/selection";
+    loan_page(&bank, "/fr/banque/gec9.aspx?webid=sample&amp;tab=details").await;
+    let detail = format!(
+        r#"<html><body>{CIC_LOGOUT}<table>
+        <tr><th>Capital restant dû</th><td>8 500,00 EUR</td></tr>
+        <tr><th>Compte de pr&#233;l&#232;vement</th><td><span>12345 20000</span>&nbsp;00012345601 63</td></tr>
+        </table></body></html>"#
+    );
+    Mock::given(method("GET"))
+        .and(path(DETAILS))
+        .and(query_param("tab", "details"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(detail))
+        .with_priority(2)
+        .expect(1)
+        .mount(&bank)
+        .await;
+    let app = TestApp::builder()
+        .with_admin()
+        .env("CREDIT_MUTUEL_BASE_URL", bank.uri())
+        .env("CIC_BASE_URL", other_bank.uri())
+        .spawn()
+        .await;
+    let (client, _) = admin_client(&app).await;
+    let login = client
+        .post("/api/cic/auth/initiate")
+        .json(&json!({"bank":"CREDIT_MUTUEL","login":"12345678","password":"secret"}))
+        .send()
+        .await;
+    assert_eq!(login.status, 200);
+    settle(&app).await;
+    let before = client.get(SELECTION).send().await.json();
+    let accounts = before["accounts"].as_array().unwrap();
+    let loan = accounts.iter().find(|r| r["type"] == "LOAN").unwrap();
+    let payer = accounts
+        .iter()
+        .find(|r| r["holder"] == "Mme Camille Exemple")
+        .unwrap();
+    assert_eq!(before["canFindPaymentAccount"], true);
+    assert!(loan.get("holder").is_none());
+    assert_eq!(payer["lastDigits"], accounts[0]["lastDigits"]);
+    assert!(
+        !bank
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.url.path() == DETAILS)
+    );
+    let payload = json!({"revision":before["revision"],"loanId":loan["id"]});
+    let hits = requests_to(&bank).await;
+    assert_eq!(
+        app.client().post(LOOKUP).json(&payload).send().await.status,
+        401
+    );
+    for (body, code) in [
+        (json!({"revision":"stale","loanId":loan["id"]}), 409),
+        (
+            json!({"revision":before["revision"],"loanId":payer["id"]}),
+            400,
+        ),
+        (
+            json!({"revision":before["revision"],"loanId":"other-member"}),
+            400,
+        ),
+        (
+            json!({"revision":before["revision"],"loanId":loan["id"],"url":"https://example.invalid/"}),
+            400,
+        ),
+    ] {
+        assert_eq!(client.post(LOOKUP).json(&body).send().await.status, code);
+    }
+    assert_eq!(requests_to(&bank).await, hits);
+    let response = client.post(LOOKUP).json(&payload).send().await;
+    assert_eq!(response.status, 200);
+    assert_eq!(response.json(), json!({"paymentAccountId":payer["id"]}));
+    assert_eq!(requests_to(&bank).await, hits + 2);
+    assert_eq!(client.get(SELECTION).send().await.json(), before);
+    assert_eq!(client.get("/api/accounts").send().await.json(), json!([]));
+    let change = json!({"revision":before["revision"],"selectedIds":[loan["id"]],
+        "paymentAccounts":{(loan["id"].as_str().unwrap()):payer["id"]}});
+    let saved = client.put(SELECTION).json(&change).send().await;
+    assert_eq!(saved.status, 200);
+    assert_eq!(requests_to(&bank).await, hits + 2);
+    assert_eq!(client.post(LOOKUP).json(&payload).send().await.status, 409);
+    assert_eq!(client.post("/api/cic/sync").send().await.status, 202);
+    settle(&app).await;
+    let choices = client.get(SELECTION).send().await.json();
+    let linked = choices["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == loan["id"])
+        .unwrap();
+    assert_eq!(linked["paymentAccountId"], payer["id"]);
+    assert!(linked.get("holder").is_none());
+    let imported = client.get("/api/accounts").send().await.json();
+    assert_eq!(imported.as_array().unwrap().len(), 1);
+    assert_eq!(imported[0]["type"], "LOAN");
+    assert_eq!(requests_to(&other_bank).await, 0);
+    assert_eq!(requests_to(&bank).await, hits + 3);
+}
+
+#[test]
+fn cic_loan_payment_requires_a_complete_unambiguous_current_account() {
+    let accounts = cic::parse_accounts(&cic_accounts_page(&cic_loans_table()))
+        .unwrap()
+        .0;
+    let loan = "1000000012345605";
+    let check = |html: &str| cic::payment_account(html, &accounts, loan);
+    let row = |label: &str, value: &str| format!("<tr><th>{label}</th><td>{value}</td></tr>");
+    let label = "Compte de prélèvement";
+    let valid = row(label, "10000 000123456 01");
+    for field in [
+        valid.clone(),
+        row(
+            "<span>Compte de prélèvement</span> (<abbr>R.I.B.</abbr>)",
+            "<span>12345 10000 00012345601 04</span>",
+        ),
+        row("Numéro du compte de prélèvement", "10000 000123456 01"),
+        row("RIB de prélèvement", "10000 000123456 01"),
+        row("IBAN de prélèvement", "FR76 1234 5100 0000 0123 4560 104"),
+        row(
+            "<abbr>N°</abbr> de compte de prélèvement",
+            "10000 000123456 01",
+        ),
+        row("Nº du compte de prélèvement", "10000 000123456 01"),
+        format!("<tr><th>Remboursement</th></tr>{valid}"),
+        row(
+            "Compte de prélèvement des échéances (R.I.B.)",
+            "10000 000123456 01",
+        ),
+        row(
+            "Compte de pr&#233;l&#232;vement des &#233;ch&#233;ances :",
+            "10000&nbsp;00012345601",
+        ),
+        row("R.I.B.", "12345 10000 00012345601"),
+        row(
+            "<span><abbr>RIB</abbr></span>",
+            "12345 10000 00012345601 04",
+        ),
+        row(
+            "Compte de remboursement",
+            "FR76 1234 5100 0000 0123 4560 104",
+        ),
+        "<dl><dt>Compte débité</dt><dd>10000-000123456-01</dd></dl>".to_owned(),
+    ] {
+        assert_eq!(check(&field), Some("1000000012345601"), "{field}");
+    }
+    for field in [
+        row("N° du prêt", "10000 000123456 01"),
+        format!("<tr><th>{label}</th></tr><tr><td>1000000012345601</td></tr>"),
+        row(label, "****5601"),
+        row(label, "10000 000-----123456 01"),
+        row(label, "5601"),
+        row(label, "20000 000123456 01"),
+        row(label, "10000 000123456 02"), // savings
+        row(label, "12345 10000 00012345601 99"),
+        row(label, "FR11 1234 5100 0000 0123 4560 104"),
+        row(label, "FR🔒 1234 5100 0000 0123 4560 104"),
+        row(label, "10000 000123456 01 / 20000 000123456 01"),
+        format!("<script>{valid}</script>"),
+        format!("<!--{valid}-->"),
+        format!("{valid}{}", row(label, "20000 000123456 01")),
+        row("Ancien compte de prélèvement", "10000 000123456 01"),
+        row(
+            "Numéro du compte de prélèvement précédent",
+            "10000 000123456 01",
+        ),
+        format!("<tr><th>{label}</th></tr>{valid}"),
+    ] {
+        assert!(check(&field).is_none(), "{field}");
+    }
+    assert!(cic::payment_account(&valid, &accounts, "1000000012345601").is_none());
+    let mut longer = accounts.clone();
+    longer[0].id = "10000000123456010".to_owned();
+    for reference in ["10000 000123456010", "12345 10000 000123456010"] {
+        assert_eq!(
+            cic::payment_account(&row(label, reference), &longer, loan),
+            Some(longer[0].id.as_str())
+        );
+    }
+    assert_never_panics(
+        "cic_loan_payment",
+        &[valid, row("R.I.B.", "12345 10000 00012345601 04")],
+        move |page| {
+            let _ = cic::payment_account(page, &accounts, loan);
+        },
+    );
+}
+
+#[tokio::test]
+async fn cic_loan_payment_accepts_a_regional_consultation_link_in_the_title() {
+    let site = cic_bank("").await;
+    let native = NativeCic::with_base_urls(&site.uri(), &site.uri());
+    let auth = native
+        .call(
+            Method::POST,
+            "/initiate",
+            json!({"login":"12345678","password":"secret"}),
+        )
+        .await
+        .unwrap();
+    site.reset().await;
+    const PATH: &str = "/cmo/fr/banque/nr/nr_devbooster.aspx";
+    let loan = cic_unnamed_loan("#")
+        .replace(r##"<a href="#" target="_self">"##, "")
+        .replace("</a>", "")
+        .replace(
+            "PRÊT IMMOBILIER",
+            &format!("<a href='{PATH}?rib=example'>PRÊT IMMOBILIER</a>"),
+        );
+    Mock::given(path(cic::ACCOUNTS_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_string(cic_accounts_page(&loan)))
+        .with_priority(2)
+        .expect(1)
+        .mount(&site)
+        .await;
+    let detail = format!(
+        r#"<html><body>{CIC_LOGOUT}<table>
+        <tr><th><span><abbr><span>RIB</span></abbr></span> du compte de prélèvement</th>
+        <td>12345 10000 00012345601</td></tr></table></body></html>"#
+    );
+    Mock::given(method("GET"))
+        .and(path(PATH))
+        .and(query_param("rib", "example"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(detail))
+        .with_priority(2)
+        .expect(1)
+        .mount(&site)
+        .await;
+    let response = native
+        .call(
+            Method::POST,
+            "/accounts/loan-payment",
+            json!({"loanId":"1000000012345605","sessionState":auth["sessionState"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response, json!({"paymentAccount":"1000000012345601"}));
+    assert_eq!(requests_to(&site).await, 2);
+}
+
+#[tokio::test]
+async fn cic_loan_payment_never_follows_other_hosts_actions_or_redirects() {
+    let site = cic_bank("").await;
+    let other = cic_bank("").await;
+    let native = NativeCic::with_base_urls(&site.uri(), &other.uri());
+    let auth = native
+        .call(
+            Method::POST,
+            "/initiate",
+            json!({"login":"12345678","password":"secret"}),
+        )
+        .await
+        .unwrap();
+    let payload = json!({"loanId":"1000000012345605","sessionState":auth["sessionState"]});
+    for href in [
+        format!("{}/fr/banque/gec9.aspx?webid=x", other.uri()),
+        "/fr/banque/deconnexion/deconnexion.cgi?webid=x".to_owned(),
+        "/fr/banque/gec9.aspx?webid=x&amp;action=confirm".to_owned(),
+        "/fr/banque/gec9.aspx?webid=x&amp;webid=y".to_owned(),
+        "/fr/banque/gec9.aspx?webid=&amp;tab=details".to_owned(),
+        "/fr/banque/gec9.aspx?tab=details".to_owned(),
+        "/fr/banque/gec9.aspx?webid=x#other".to_owned(),
+        "javascript:alert(1)".to_owned(),
+        "/fr/banque/gec9.aspx?webid=redirect".to_owned(),
+    ] {
+        site.reset().await;
+        loan_page(&site, &href).await;
+        Mock::given(path("/fr/banque/gec9.aspx"))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("location", "/fr/authentification.html"),
+            )
+            .mount(&site)
+            .await;
+        let result = native
+            .call(Method::POST, "/accounts/loan-payment", payload.clone())
+            .await;
+        if href.ends_with("redirect") {
+            assert!(result.is_err());
+            assert_eq!(requests_to(&site).await, 2);
+        } else {
+            assert_eq!(result.unwrap(), json!({"paymentAccount":null}));
+            assert_eq!(requests_to(&site).await, 1);
+        }
+        assert_eq!(requests_to(&other).await, 0);
+    }
+}
+
 #[tokio::test]
 async fn credit_mutuel_pauses_a_delegated_holder_and_retains_uncertain_loan_balances() {
     let bank = cic_bank("").await;

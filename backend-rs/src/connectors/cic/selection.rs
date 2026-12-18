@@ -2,7 +2,7 @@
 //! Only the account identity governs imports. A bank-provided holder is a display hint.
 //! The encrypted catalogue never stores credentials or balances.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use axum::Json as AxumJson;
 use axum::extract::State;
@@ -10,14 +10,21 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{BANK, EXTERNAL_ID_PREFIX, Fetched, Site, session};
+use super::{
+    ACCOUNTS_TIMEOUT, BANK, EXTERNAL_ID_PREFIX, Fetched, SYNC_RATE_LIMITED, SidecarSession,
+    SidecarSyncStatus, Site, client, consume, session,
+};
 use crate::AppState;
 use crate::auth::Auth;
 use crate::db::{self, AsDbHandle, DbHandle};
 use crate::error::{AppError, AppResult};
+use crate::http::client_ip::ClientIp;
 use crate::http::json::{Errors, Json, Validate};
+use crate::http::rate_limit::policies;
 use crate::ledger::accounts;
 use crate::ledger::model::{Account, AccountType};
+use crate::native_sidecars::is_native_url;
+use serde_json::Map;
 
 #[derive(Serialize, Deserialize)]
 struct Choice {
@@ -25,10 +32,22 @@ struct Choice {
     external_id: String,
     name: String,
     holder: Option<String>,
+    // Optional local grouping, never an assertion of legal ownership or sync consent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    payment_account_id: Option<String>,
     kind: AccountType,
     selected: bool,
     // Preserve a separate decision to hide this account on the visibility tab.
     hidden_before_pause: bool,
+}
+
+impl Choice {
+    fn can_link(&self) -> bool {
+        self.kind == AccountType::Loan && self.holder.is_none()
+    }
+    fn can_pay(&self) -> bool {
+        self.kind == AccountType::Checking && self.holder.is_some()
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -87,13 +106,51 @@ impl Catalog {
                     external_id: id.clone(),
                     name: account.name.clone(),
                     holder: None,
+                    payment_account_id: None,
                     kind: account.account_type,
                     selected: true,
                     hidden_before_pause: false,
                 });
             }
         }
+        catalog.prune_links();
         Ok(catalog)
+    }
+
+    fn prune_links(&mut self) {
+        let candidates: HashSet<_> = self
+            .accounts
+            .iter()
+            .filter(|a| a.can_pay())
+            .map(|a| a.id.clone())
+            .collect();
+        for row in &mut self.accounts {
+            if !row.can_link()
+                || row
+                    .payment_account_id
+                    .as_ref()
+                    .is_some_and(|id| !candidates.contains(id))
+            {
+                row.payment_account_id = None;
+            }
+        }
+    }
+
+    fn link_payments(&mut self, changes: HashMap<String, Option<String>>) -> AppResult<()> {
+        for (loan, payment) in changes {
+            if payment
+                .as_ref()
+                .is_some_and(|id| !self.accounts.iter().any(|a| &a.id == id && a.can_pay()))
+            {
+                return Err(invalid_link());
+            }
+            self.accounts
+                .iter_mut()
+                .find(|a| a.id == loan && a.can_link())
+                .ok_or_else(invalid_link)?
+                .payment_account_id = payment;
+        }
+        Ok(())
     }
 
     pub(super) fn discover(&mut self, fetched: &Fetched, imported: &[Account]) {
@@ -143,11 +200,13 @@ impl Catalog {
                 external_id: data.external_id.clone(),
                 name: data.name.clone(),
                 holder: data.holder.clone(),
+                payment_account_id: None,
                 kind: data.account_type,
                 selected: !self.restricted,
                 hidden_before_pause: false,
             });
         }
+        self.prune_links();
     }
 
     pub(super) fn includes(&self, external_id: &str) -> bool {
@@ -188,6 +247,7 @@ struct Item {
     name: String,
     holder: Option<String>,
     last_digits: Option<String>,
+    payment_account_id: Option<String>,
     #[serde(rename = "type")]
     kind: AccountType,
     selected: bool,
@@ -202,6 +262,7 @@ pub(super) struct Selection {
     needs_review: bool,
     restricted: bool,
     loans_incomplete: bool,
+    can_find_payment_account: bool,
     accounts: Vec<Item>,
 }
 
@@ -210,6 +271,8 @@ pub(super) struct Selection {
 pub(super) struct Replace {
     revision: String,
     selected_ids: Vec<String>,
+    #[serde(default)]
+    payment_accounts: HashMap<String, Option<String>>,
 }
 
 impl Validate for Replace {
@@ -224,7 +287,8 @@ impl Validate for Replace {
 }
 
 struct Current {
-    session_id: i64,
+    session: SidecarSession,
+    can_find_payment_account: bool,
     site: Site,
     imported: Vec<Account>,
     catalog: Catalog,
@@ -249,7 +313,13 @@ impl Current {
             accounts::find_all_by_member_and_provider(&mut *conn, member, site.provider()).await?;
         let catalog = Catalog::load(state, conn, member, site, &imported).await?;
         Ok(Self {
-            session_id: current.id,
+            can_find_payment_account: current.active
+                && !matches!(
+                    current.sync_status,
+                    SidecarSyncStatus::Queued | SidecarSyncStatus::Running
+                )
+                && is_native_url(state.connectors.base_url(BANK.service_name())),
+            session: current,
             site,
             imported,
             catalog,
@@ -257,7 +327,17 @@ impl Current {
     }
 
     fn revision(&self) -> String {
-        format!("{}-{}", self.session_id, self.catalog.revision)
+        format!("{}-{}", self.session.id, self.catalog.revision)
+    }
+
+    fn check_revision(&self, revision: &str) -> AppResult<()> {
+        if self.revision() != revision {
+            return Err(AppError::status(
+                StatusCode::CONFLICT,
+                "The account list has changed",
+            ));
+        }
+        Ok(())
     }
 
     fn response(self) -> Selection {
@@ -289,6 +369,7 @@ impl Current {
                     id: row.id,
                     name,
                     holder: row.holder,
+                    payment_account_id: row.payment_account_id,
                     last_digits,
                     kind: row.kind,
                     selected: row.selected,
@@ -305,6 +386,7 @@ impl Current {
             needs_review: self.catalog.needs_review,
             restricted: self.catalog.restricted,
             loans_incomplete: self.catalog.loans_incomplete,
+            can_find_payment_account: self.can_find_payment_account,
             accounts,
         }
     }
@@ -325,12 +407,8 @@ pub(super) async fn replace(
 ) -> AppResult<AxumJson<Selection>> {
     let mut tx = state.db.begin().await?;
     let mut current = Current::read(&state, &mut tx.as_handle(), auth.member_id, true).await?;
-    if current.revision() != req.revision {
-        return Err(AppError::status(
-            StatusCode::CONFLICT,
-            "The account list has changed",
-        ));
-    }
+    current.check_revision(&req.revision)?;
+    current.catalog.link_payments(req.payment_accounts)?;
     let ids: HashSet<_> = req.selected_ids.iter().collect();
     if ids.len() != req.selected_ids.len()
         || current
@@ -370,4 +448,92 @@ pub(super) async fn replace(
         .await?;
     tx.commit().await?;
     Ok(AxumJson(current.response()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Lookup {
+    revision: String,
+    loan_id: String,
+}
+
+impl Validate for Lookup {
+    fn validate(&self, errors: &mut Errors) {
+        errors.not_blank("revision", Some(&self.revision)).size(
+            "revision",
+            Some(&self.revision),
+            1,
+            100,
+        );
+        errors
+            .not_blank("loanId", Some(&self.loan_id))
+            .size("loanId", Some(&self.loan_id), 1, 100);
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeMatch {
+    payment_account: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Suggestion {
+    payment_account_id: Option<String>,
+}
+
+/// Explicit, read-only suggestion. No reauthentication, queue or changes to the ledger.
+pub(super) async fn lookup(
+    State(state): State<AppState>,
+    auth: Auth,
+    ip: ClientIp,
+    Json(req): Json<Lookup>,
+) -> AppResult<AxumJson<Suggestion>> {
+    let current = Current::read(&state, &mut state.db.pool_handle(), auth.member_id, false).await?;
+    current.check_revision(&req.revision)?;
+    let loan = current
+        .catalog
+        .accounts
+        .iter()
+        .find(|a| a.id == req.loan_id && a.can_link())
+        .and_then(|a| a.external_id.strip_prefix("cic_loan_"))
+        .ok_or_else(invalid_link)?;
+    if !current.can_find_payment_account {
+        return Err(AppError::BadRequest("Loan lookup unavailable".into()));
+    }
+    consume(&state, &policies::SYNC, &ip, SYNC_RATE_LIMITED)?;
+    let mut body = Map::new();
+    body.insert(
+        "sessionState".into(),
+        state.crypto.decrypt(&current.session.session_state)?.into(),
+    );
+    body.insert("loanId".into(), loan.into());
+    current.site.tag(&mut body);
+    let response: NativeMatch = client(&state)
+        .post(
+            "/accounts/loan-payment",
+            &body,
+            ACCOUNTS_TIMEOUT,
+            "Could not identify the loan payment account",
+            None,
+        )
+        .await?;
+    // The session could have changed during the two requests. Never expose a foreign ID.
+    let latest = Current::read(&state, &mut state.db.pool_handle(), auth.member_id, false).await?;
+    latest.check_revision(&req.revision)?;
+    let payment_account_id = response.payment_account.and_then(|number| {
+        let external_id = format!("{EXTERNAL_ID_PREFIX}{number}");
+        latest
+            .catalog
+            .accounts
+            .into_iter()
+            .find(|a| a.can_pay() && a.external_id == external_id)
+            .map(|a| a.id)
+    });
+    Ok(AxumJson(Suggestion { payment_account_id }))
+}
+
+fn invalid_link() -> AppError {
+    AppError::BadRequest("Invalid loan payment account".into())
 }

@@ -7,6 +7,7 @@
 //! - `POST /complete` `{processId, code?}`
 //! - `POST /accounts` `{sessionState}` -> `[{externalId, name, holder?, type, balanceEur, snapshotComplete}]`
 //! - `POST /accounts/listing` `{sessionState}` -> `{accounts: [...], categoriesRead: ["CHECKING"|"SAVINGS"|"LOAN"], loansIncomplete}`
+//! - `POST /accounts/loan-payment` `{sessionState, loanId}` -> `{paymentAccount: string | null}`
 //!
 //! Every `POST` body takes an optional `bank`, `"CIC"` (the default) or `"CREDIT_MUTUEL"`: the
 //! site the request is for.
@@ -29,6 +30,9 @@ use super::euro_info::{
     UpstreamError,
 };
 use super::{NativeSidecar, NativeSidecarError};
+
+mod repayment;
+pub use repayment::payment_account;
 
 pub const DEFAULT_BASE_URL: &str = "https://www.cic.fr";
 pub const CREDIT_MUTUEL_BASE_URL: &str = "https://www.creditmutuel.fr";
@@ -219,7 +223,11 @@ impl NativeSidecar for NativeCic {
             (&method, path),
             (
                 &Method::POST,
-                "/initiate" | "/complete" | "/accounts" | "/accounts/listing"
+                "/initiate"
+                    | "/complete"
+                    | "/accounts"
+                    | "/accounts/listing"
+                    | "/accounts/loan-payment"
             )
         ) {
             return Err(NativeSidecarError::new(StatusCode::NOT_FOUND, "Not Found"));
@@ -228,6 +236,7 @@ impl NativeSidecar for NativeCic {
         match path {
             "/initiate" => euro.handle_initiate(body).await,
             "/complete" => euro.handle_complete(body).await,
+            "/accounts/loan-payment" => repayment::lookup(euro, body).await,
             "/accounts" => {
                 let listing = self.read_accounts(euro, body).await?;
                 Ok(serde_json::to_value(listing.accounts).expect("serialize CIC accounts"))
@@ -1219,6 +1228,14 @@ fn parse_row(cells: &str, category: &str) -> Result<ParsedAccount, AccountsForma
 }
 
 pub fn parse_accounts_listing(page: &str) -> Result<AccountsListing, AccountsFormatError> {
+    parse_listing(page, |_, _| {})
+}
+
+// A loan lookup needs the chosen row's link, which should never be part of a listing.
+fn parse_listing(
+    page: &str,
+    mut visit: impl FnMut(&ParsedAccount, &str),
+) -> Result<AccountsListing, AccountsFormatError> {
     if !DOCUMENT_END_RE.is_match(page) {
         return Err(AccountsFormatError::new(
             FORMAT_CHANGED,
@@ -1326,6 +1343,7 @@ pub fn parse_accounts_listing(page: &str) -> Result<AccountsListing, AccountsFor
                     "The same account is listed twice",
                 ));
             }
+            visit(&parsed, cells);
             accounts.push(parsed);
         }
 
