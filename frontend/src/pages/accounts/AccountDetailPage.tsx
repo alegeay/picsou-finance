@@ -146,7 +146,7 @@ export function AccountDetailPage() {
     return {
       name: account.name,
       type: account.type,
-      provider: (account.type === 'LOAN' ? debt?.lenderName : account.provider) ?? '',
+      provider: (account.type === 'LOAN' ? debt?.lenderName ?? (account.isCicLoan ? account.provider : '') : account.provider) ?? '',
       currency: account.currency,
       currentBalance: account.type === 'CREDIT_CARD'
         ? Math.abs(account.currentBalance)
@@ -188,7 +188,10 @@ export function AccountDetailPage() {
       openedAt: data.openedAt || undefined,
     }
     try {
-      await updateAccount.mutateAsync({ id: account.id, data: request })
+      // Editing only a bank loan's terms needs one write. Never replay a stale balance.
+      if (!account.isCicLoan || data.type !== 'LOAN' || data.name !== account.name || data.currency !== account.currency) {
+        await updateAccount.mutateAsync({ id: account.id, data: request })
+      }
       if (data.type === 'LOAN' && data.borrowedAmount && data.borrowedAmount > 0) {
         await updateDebt.mutateAsync({
           id: account.id,
@@ -317,6 +320,8 @@ export function AccountDetailPage() {
 
   const template = account ? accountTemplate(account.type) : null
   const isLoan = template === 'loan'
+  const cicLoanId = isLoan && account?.isCicLoan && !account.isManual && account.isOwner !== false && account.currency === 'EUR'
+    ? account.id : undefined
   const isPeerLoan = template === 'peerLoan'
   const isRealEstate = template === 'property'
   // A house has no ledger worth reading: what moves its value is the estimate, not transactions;
@@ -364,12 +369,14 @@ export function AccountDetailPage() {
       // What is owed reads as a positive amount in plain ink, as the Accounts page's debts do: a
       // loan being repaid is not a loss, and the old page wrote it large and red. Without a
       // schedule (no rate or term recorded), the balance alone, with no facts to go with it.
-      const { facts, footnote } = loanFacts(loan?.summary, account.sharePercent, locale, t, money)
+      const { facts, footnote } = loanFacts(loan?.summary, account.sharePercent, locale, t, money, account.isCicLoan)
+      const bankNote = account.isCicLoan && account.debt ? t('debt.bank.estimate')
+        : cicLoanId != null ? t('debt.bank.hint') : undefined
       return {
         label: t('accounts.stillOwed'),
         value: loan?.summary.remainingBalance ?? Math.abs(memberBalance(account)),
         facts: [...facts, ...native],
-        footnote,
+        footnote: [footnote, bankNote].filter(Boolean).join(' ') || undefined,
         // The schedule below is the page's curve: the balance's own would draw the same descent.
         showsCurve: false,
       }
@@ -821,6 +828,7 @@ export function AccountDetailPage() {
         error={editError}
         defaultValues={editDefaultValues}
         canTakeOver={account?.canTakeOver}
+        cicLoanId={cicLoanId}
         accounts={accounts}
         title={t('accounts.editAccount')}
         loading={updateAccount.isPending || updateDebt.isPending}

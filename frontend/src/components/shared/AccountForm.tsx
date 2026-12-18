@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useForm, useWatch, Controller, type Resolver } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
@@ -11,7 +11,10 @@ import { Selector, type SelectorOptionType } from '@astryxdesign/core/Selector'
 import { Text } from '@astryxdesign/core/Text'
 import { TextInput } from '@astryxdesign/core/TextInput'
 import type { ISODateString } from '@astryxdesign/core/utils'
-import type { Account, AccountType } from '@/types/api'
+import type { Account, AccountType, LoanTerms } from '@/types/api'
+import type { Evidence } from '@/features/accounts/loan-contract'
+import { CicLoanTerms, type LoanFillResult } from '@/components/loan/CicLoanTerms'
+import { useAppStore } from '@/stores/app-store'
 import { DialogForm } from '@/components/shared/DialogForm'
 import { NumericField } from '@/components/shared/NumericInput'
 import { LogoPicker } from '@/components/shared/LogoPicker'
@@ -99,6 +102,8 @@ interface AccountFormProps {
   defaultValues?: Partial<AccountFormData>
   /** True when editing a synced account the backend allows taking over by hand (#560). */
   canTakeOver?: boolean
+  /** The owner's synced CIC or Crédit Mutuel loan. */
+  cicLoanId?: number
   title?: string
   loading?: boolean
   /** What a failed save said; the form stays open on it so the member can retry. */
@@ -135,7 +140,7 @@ const EMPTY_DEFAULTS: AccountFormData = {
   endDate: '',
 }
 
-export function AccountForm({ open, onOpenChange, onSubmit, defaultValues, canTakeOver, title, loading, error, accounts = [] }: AccountFormProps) {
+export function AccountForm({ open, onOpenChange, onSubmit, defaultValues, canTakeOver, cicLoanId, title, loading, error, accounts = [] }: AccountFormProps) {
   return (
     <Dialog isOpen={open} onOpenChange={onOpenChange} width={640} padding={6} purpose="form">
       {/* Mount the form only while open so initial values come straight from props —
@@ -147,6 +152,7 @@ export function AccountForm({ open, onOpenChange, onSubmit, defaultValues, canTa
           onSubmit={onSubmit}
           defaultValues={defaultValues}
           canTakeOver={canTakeOver}
+          cicLoanId={cicLoanId}
           loading={loading}
           error={error}
           accounts={accounts}
@@ -156,14 +162,7 @@ export function AccountForm({ open, onOpenChange, onSubmit, defaultValues, canTa
   )
 }
 
-interface AccountFormBodyProps {
-  title?: string
-  onOpenChange: (open: boolean) => void
-  onSubmit: (data: AccountFormData) => void
-  defaultValues?: Partial<AccountFormData>
-  canTakeOver?: boolean
-  loading?: boolean
-  error?: string | null
+interface AccountFormBodyProps extends Omit<AccountFormProps, 'open'> {
   accounts: Account[]
 }
 
@@ -177,11 +176,14 @@ function formValues(values: AccountFormData, locale: string): AccountFormValues 
   return out
 }
 
-function AccountFormBody({ title, onOpenChange, onSubmit, defaultValues, canTakeOver, loading, error, accounts }: AccountFormBodyProps) {
+function AccountFormBody({ title, onOpenChange, onSubmit, defaultValues, canTakeOver, cicLoanId, loading, error, accounts }: AccountFormBodyProps) {
   const { t, i18n } = useTranslation()
   const locale = localeFromLanguage(i18n.resolvedLanguage ?? i18n.language)
   const propertyAccounts = accounts.filter(a => a.type === 'REAL_ESTATE')
-  const { handleSubmit, setValue, control, formState: { errors } } = useForm<AccountFormValues, unknown, AccountFormData>({
+  const hidden = useAppStore(s => s.hideAmounts)
+  const [reading, setReading] = useState(false)
+  const [evidence, setEvidence] = useState<Partial<Record<keyof AccountFormValues, { text: string, pages: number[] }>>>({})
+  const { handleSubmit, setValue, setError, getValues, getFieldState, control, formState: { errors } } = useForm<AccountFormValues, unknown, AccountFormData>({
     // The schema reads the typed text into numbers; the form keeps the text.
     resolver: zodResolver(accountSchema) as unknown as Resolver<AccountFormValues, unknown, AccountFormData>,
     defaultValues: formValues({ ...EMPTY_DEFAULTS, ...defaultValues }, locale),
@@ -194,6 +196,43 @@ function AccountFormBody({ title, onOpenChange, onSubmit, defaultValues, canTake
   const selectedType = useWatch({ control, name: 'type' })
   const selectedProvider = useWatch({ control, name: 'provider' })
   const selectedCurrency = useWatch({ control, name: 'currency' })
+  const bankLoan = cicLoanId != null && selectedType === 'LOAN'
+  // The lender and other terms live on the debt record, which requires an original amount.
+  function hasTerms(values: AccountFormValues | AccountFormData) {
+    return (values.provider ?? '') !== (defaultValues?.provider ?? '') || [
+      values.interestRatePct, values.monthlyPayment, values.insuranceMonthly,
+      values.fileFees, values.startDate, values.endDate, values.linkedAccountId,
+    ].some(value => value != null && value !== '')
+  }
+  const enteredTerms = useWatch({ control, disabled: !bankLoan, compute: hasTerms })
+  const needsPrincipal = bankLoan && enteredTerms
+
+  function fillTerms(terms: LoanTerms, sources: Evidence): LoanFillResult {
+    // A locally chosen PDF may belong to another loan. Compare original amounts only.
+    const principal = getValues('borrowedAmount')
+    if (sources.borrowedAmount && principal && parseAmount(principal) !== terms.borrowedAmount) {
+      return 'differentLoan'
+    }
+    let changed = false
+    const added: typeof evidence = {}
+    for (const key of ['borrowedAmount', 'interestRate', 'monthlyPayment', 'insuranceMonthly', 'fileFees', 'startDate', 'endDate'] as const) {
+      const field = key === 'interestRate' ? 'interestRatePct' : key
+      const value = terms[key]
+      // Check at completion, including edits made while the consultation was in flight.
+      if (value == null || getValues(field) || getFieldState(field).isDirty) continue
+      const text = typeof value === 'string' ? value : editableAmount(key === 'interestRate' ? value * 100 : value, locale)
+      setValue(field, text, { shouldDirty: true, shouldValidate: true })
+      if (sources[key]) added[field] = { text, pages: sources[key] }
+      changed = true
+    }
+    if (changed) setEvidence(previous => ({ ...previous, ...added }))
+    return changed ? 'review' : 'unchanged'
+  }
+
+  function source(field: keyof AccountFormValues, value?: string) {
+    const origin = evidence[field]
+    return origin && origin.text === value ? t('debt.bank.source', { pages: origin.pages.join(', ') }) : undefined
+  }
 
   // The types grouped as the Accounts page groups them, so a member finds "Livret A" under
   // savings books rather than in a list of twenty-three.
@@ -255,6 +294,10 @@ function AccountFormBody({ title, onOpenChange, onSubmit, defaultValues, canTake
   const showManualToggle = !MANUAL_ONLY_TYPES.includes(selectedType) && (!isEditingSynced || showTakeOver)
 
   function handleFormSubmit(data: AccountFormData) {
+    if (bankLoan && !data.borrowedAmount && hasTerms(data)) {
+      setError('borrowedAmount', { type: 'required', message: t('debt.bank.needAmount') }, { shouldFocus: true })
+      return
+    }
     if (data.type === 'SCPI' || data.type === 'PEER_LOAN') {
       // Unmounted fields keep their last value. A balance typed before the type change must not be
       // saved; on edit of a synced account, never force isManual=true from the form (the backend
@@ -279,7 +322,8 @@ function AccountFormBody({ title, onOpenChange, onSubmit, defaultValues, canTake
     if (!errors[field]) return undefined
     return {
       type: 'error' as const,
-      message: field === 'interestRatePct' ? t('accounts.form.rateInvalid') : t('accounts.form.amountInvalid'),
+      message: errors[field].type === 'required' ? t('debt.bank.needAmount')
+        : field === 'interestRatePct' ? t('accounts.form.rateInvalid') : t('accounts.form.amountInvalid'),
     }
   }
 
@@ -293,6 +337,9 @@ function AccountFormBody({ title, onOpenChange, onSubmit, defaultValues, canTake
           ref={f.ref}
           label={label}
           value={f.value ?? ''}
+          isReadOnly={bankLoan && field === 'currentBalance'}
+          description={field === 'borrowedAmount' && needsPrincipal && !f.value && !errors.borrowedAmount
+            ? t('debt.bank.needAmount') : source(field, f.value)}
           onChange={f.onChange}
           onBlur={f.onBlur}
           isOptional={extra?.isOptional}
@@ -311,7 +358,7 @@ function AccountFormBody({ title, onOpenChange, onSubmit, defaultValues, canTake
           label={label}
           value={(field.value || undefined) as ISODateString | undefined}
           onChange={(value) => field.onChange(value ?? '')}
-          description={extra?.description}
+          description={source(name, field.value) ?? extra?.description}
           isOptional
           width="100%"
         />
@@ -330,6 +377,7 @@ function AccountFormBody({ title, onOpenChange, onSubmit, defaultValues, canTake
       onClose={() => onOpenChange(false)}
       onSubmit={handleSubmit(handleFormSubmit)}
       submitLabel={t('common.save')}
+      canSubmit={!reading}
       submitting={loading}
       error={error}
     >
@@ -387,7 +435,7 @@ function AccountFormBody({ title, onOpenChange, onSubmit, defaultValues, canTake
                 searchPlaceholder={t('common.search')}
                 presentation="adaptive"
                 width="100%"
-                isDisabled={selectedType === 'SCPI'}
+                isDisabled={selectedType === 'SCPI' || bankLoan}
                 description={selectedType === 'SCPI' ? t('accounts.form.scpiInEuros') : undefined}
               />
             )}
@@ -434,13 +482,26 @@ function AccountFormBody({ title, onOpenChange, onSubmit, defaultValues, canTake
 
       {selectedType === 'LOAN' && (
         <>
-          <BankPicker
-            label={t('debt.lenderName')}
-            isOptional
-            value={selectedProvider ?? ''}
-            placeholder="Crédit Agricole"
-            onChange={handleBankChange}
-          />
+          {bankLoan && selectedCurrency === 'EUR' && !hidden && (
+            <CicLoanTerms accountId={cicLoanId} disabled={!!loading} onBusy={setReading} onFill={fillTerms} />
+          )}
+          {bankLoan ? (
+            <TextInput
+              label={t('debt.lenderName')}
+              isOptional
+              value={selectedProvider ?? ''}
+              onChange={value => setValue('provider', value)}
+              autoComplete="off"
+            />
+          ) : (
+            <BankPicker
+              label={t('debt.lenderName')}
+              isOptional
+              value={selectedProvider ?? ''}
+              placeholder="Crédit Agricole"
+              onChange={handleBankChange}
+            />
+          )}
           {propertyAccounts.length > 0 && (
             <Controller
               name="linkedAccountId"
@@ -460,9 +521,9 @@ function AccountFormBody({ title, onOpenChange, onSubmit, defaultValues, canTake
             />
           )}
           <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
-            {amountField('borrowedAmount', t('debt.borrowedAmount'), { isOptional: true })}
-            {amountField('interestRatePct', `${t('debt.interestRate')} (%)`, { isOptional: true })}
-            {amountField('monthlyPayment', t('debt.monthlyPayment'), { isOptional: true })}
+            {amountField('borrowedAmount', t('debt.borrowedAmount'), { isOptional: !needsPrincipal })}
+            {amountField('interestRatePct', `${t(bankLoan ? 'debt.bank.nominal' : 'debt.interestRate')} (%)`, { isOptional: true })}
+            {amountField('monthlyPayment', t(bankLoan ? 'debt.bank.wholePayment' : 'debt.monthlyPayment'), { isOptional: true })}
             {amountField('insuranceMonthly', t('debt.insuranceMonthly'), { isOptional: true })}
             {amountField('fileFees', t('debt.fileFees'), { isOptional: true })}
           </div>

@@ -30,6 +30,38 @@ the connector leaves debt metadata alone. The detail page shows the member’s s
 of the remaining balance as a positive amount and requests an amortization schedule
 only when debt details exist.
 
+## Contract terms for synced loans
+
+Owners of EUR loans synced through the CIC and Crédit Mutuel connector can complete
+the loan under **Edit**. Choose a French PDF agreement from the device, or request
+an [explicit bank consultation](cic-banking.md#completing-loan-terms). Both actions
+leave existing entries, including zero and edits made while waiting, intact.
+Check the proposed values, supply the original principal if missing, then save.
+Cancel discards the proposal. Privacy mode hides the two import actions.
+
+The browser loads PDF.js on demand and reads the text locally. It never uploads the file.
+Each suggestion identifies its source page. When several loans or differing rates or
+principal amounts are detected, choose a page or a consecutive range for one contract.
+If the PDF gives a different original amount from the one already entered, the form
+leaves all fields unchanged. This check never uses the outstanding balance.
+Encrypted files, image-only scans and documents over 20 MiB, 150 pages or 1.5 million
+characters require a smaller, unlocked, text-based copy or manual entry.
+
+The reader looks for explicitly labelled original principal, nominal annual interest,
+monthly insurance, application fees, monthly payment including insurance, start and
+end dates. It accepts a payment excluding insurance only when the monthly premium is
+known, and adds it once. It ignores effective rates (TAEG, TAEA), total insurance,
+first or maximum premiums, variable rates and guarantee fees. A first installment date cannot supply
+the start date. Unrecognised or ambiguous amounts stay blank.
+
+For these accounts, the latest synced principal determines net worth, loan progress,
+linked property equity and the current balance in the loan summary. The schedule and
+interest costs remain estimates at the stated terms. The server requires dates and an
+explicit rate (including zero) to project an amortisation schedule for these loans.
+The overview never replaces confirmed terms, including after a prepayment.
+PostgreSQL V174 and the SQLite decimal codec preserve the rate to six decimals as a
+ratio, which keeps up to four decimal places in the percentage shown on the loan.
+
 ## Context
 
 `LOAN` accounts represent debts (mortgage, consumer loan, etc.). Until this feature, a LOAN
@@ -190,7 +222,11 @@ BalanceSnapshot persisted  →  historical balance chart steps down monthly
   and ownership-share weighting (50/50 owner & co-owner reads, stranger 404, 100% restored, 0%-share owner)
 - `frontend/src/components/loan/LoanDetailSection.test.tsx` — the curve's points on their calendar
   days west of Greenwich, today marked only inside the schedule, the terms without the summary's
-  figures, a rate to two decimals, a term in years and months, no cost in all for interest alone,
+  figures, a rate with up to four decimals, a term in years and months, no cost in all for interest alone,
   the linked account named by its type and left out once unlisted, nothing while loading or failing
 - `frontend/src/pages/accounts/account-facts.test.ts` (`loanFacts`) — the four facts uncoloured, the
   insurance named in the payment, none for an interest-free loan, a co-owned loan's footnote
+- `frontend/src/features/accounts/loan-contract.test.ts` and `frontend/src/components/loan/CicLoanTerms.test.tsx`
+  exercise French contract labels, page selection, variable premiums, privacy mode and edits during a lookup.
+- `backend-rs/tests/integration/native_sidecars_a.rs` checks the read-only preview and the
+  outstanding principal across an edit, a linked property and the next sync.

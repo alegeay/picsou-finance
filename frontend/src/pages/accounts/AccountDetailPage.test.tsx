@@ -38,6 +38,7 @@ const hooks = vi.hoisted(() => ({
 const accountFormProps = vi.hoisted(() => ({
   last: null as null | {
     open: boolean
+    cicLoanId?: number
     error?: string | null
     onOpenChange: (open: boolean) => void
     onSubmit: (data: unknown) => unknown
@@ -497,7 +498,19 @@ describe('AccountDetailPage loan ownership editor', () => {
     expect(hooks.useLoanSummary).toHaveBeenCalledWith(7, false)
     expect(hooks.useLoanSummary).not.toHaveBeenCalledWith(7)
     expect(screen.getByText('accounts.stillOwed')).toBeInTheDocument()
+    // The label alone cannot distinguish an Enable Banking loan.
+    expect(accountFormProps.last?.cicLoanId).toBeUndefined()
     expect(screen.getByText(/4[\s\u202f\u00a0,.]250/)).not.toHaveTextContent(/[-−]/)
+  })
+
+  it('offers the contract to the owner of the actual CIC loan only', () => {
+    hooks.useAccount.mockReturnValue({
+      data: { ...LOAN_ACCOUNT, isManual: false, isCicLoan: true, isOwner: true, currency: 'EUR' },
+      isLoading: false,
+    })
+    renderLoanPage()
+    expect(accountFormProps.last?.cicLoanId).toBe(7)
+    expect(screen.getByText('debt.bank.hint')).toBeInTheDocument()
   })
 
   it('applies the member share before displaying outstanding principal without a schedule', () => {

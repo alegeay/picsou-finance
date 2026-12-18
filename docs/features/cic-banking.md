@@ -6,7 +6,7 @@
 
 Enable Banking can return a CIC current account while missing savings accounts such as a
 Livret A, LDDS or PEL. Picsou reads current and savings balances directly from the CIC or
-Crédit Mutuel customer site. It also reads outstanding loan principal. It imports balances only.
+Crédit Mutuel customer site. It also reads outstanding loan principal. Sync imports balances only.
 One login can include accounts held by other people under a delegation.
 
 ## Choosing accounts
@@ -59,6 +59,23 @@ as they were. Clear the link by choosing **Not specified**. A bank-provided borr
 takes precedence if one appears later. The catalogue refreshes the payer's identity
 from the overview even when its balance is paused. A removed or ineligible payer
 clears the link.
+
+### Completing loan terms
+
+On the loan page, the owner can choose **Edit** and then **Read PDF agreement**.
+The [loan form](loans.md#contract-terms-for-synced-loans) shows the page numbers beside
+suggestions. The file stays in the browser. **Fill from the bank** is a separate,
+optional consultation if the bank shows these terms on the loan detail page.
+Both actions fill empty fields for review. Only **Save** records the terms.
+
+`POST /api/cic/loan-terms` accepts only `{accountId}` with the local account ID.
+It requires an imported, selected EUR loan of the authenticated member at the connected
+site, a native connector and an active session with no pending sync. The same
+consultation safeguards as for a repayment account apply, including a fresh overview
+and a single bank-supplied link. This action works with or without a named borrower.
+After the read, the server checks the session, catalogue revision and selected loan
+again. It returns only the recognised amounts, annual nominal rate as a ratio and
+ISO dates. An empty proposal is `{}`. The response omits loan numbers, names and URLs.
 
 ### Storage and API
 
@@ -249,7 +266,7 @@ login says which site it is for.
   unreadable: nothing is sent, and a sync of that session fails with `SESSION_EXPIRED`. A session
   without stored credentials reads as CIC. A login at one site does not replay the session stored
   for the other.
-- **Site selection** applies to `/initiate`, `/complete`, `/accounts/listing` and `/accounts/loan-payment`.
+- **Site selection** applies to `/initiate`, `/complete`, `/accounts/listing`, `/accounts/loan-payment` and `/accounts/loan-terms`.
   Requests for Crédit Mutuel include `bank: "CREDIT_MUTUEL"`. CIC requests omit `bank`.
   Each site has a separate client and pending second factors. A confirmation started at one site
   cannot be completed at the other. Tests override the hosts with `CIC_BASE_URL` and
