@@ -57,8 +57,8 @@ export function CicTab() {
           connected={connected}
           busy={save.isPending || sync.isPending || selection.isFetching}
           error={save.isError ? t("sync.cic.selection.saveError") : undefined}
-          onSave={(selectedIds, syncNow) => {
-            save.mutate({ revision: data.revision, selectedIds }, {
+          onSave={(selectedIds, syncNow, paymentAccounts) => {
+            save.mutate({ revision: data.revision, selectedIds, ...(paymentAccounts && { paymentAccounts }) }, {
               onSuccess: () => {
                 toast.success(t("sync.cic.selection.saved"))
                 if (syncNow) sync.mutate(undefined, {

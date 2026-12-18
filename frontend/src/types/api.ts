@@ -1671,6 +1671,8 @@ export interface CicAccountChoice {
   name: string
   type: AccountType
   holder?: string
+  /** A local checking account choice, independent of the borrower and of consent. */
+  paymentAccountId?: string
   lastDigits?: string
   selected: boolean
   imported: boolean
@@ -1682,6 +1684,7 @@ export interface CicSelection {
   needsReview: boolean
   restricted: boolean
   loansIncomplete: boolean
+  canFindPaymentAccount: boolean
   accounts: CicAccountChoice[]
 }
 

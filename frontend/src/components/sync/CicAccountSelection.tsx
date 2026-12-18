@@ -4,8 +4,11 @@ import { Button } from '@astryxdesign/core/Button'
 import { CheckboxInput } from '@astryxdesign/core/CheckboxInput'
 import { FieldStatus } from '@astryxdesign/core/FieldStatus'
 import { Heading } from '@astryxdesign/core/Heading'
+import { Selector } from '@astryxdesign/core/Selector'
 import { Text } from '@astryxdesign/core/Text'
+import { useCicPaymentAccount } from '@/features/sync/hooks'
 import { accountTypeLabelKey } from '@/lib/constants'
+import { getErrorStatus } from '@/lib/errors'
 import { useAppStore } from '@/stores/app-store'
 import type { CicAccountChoice, CicSelection } from '@/types/api'
 
@@ -13,22 +16,51 @@ interface Props {
   data: CicSelection
   connected: boolean
   busy: boolean
-  onSave: (ids: string[], sync: boolean) => void
+  onSave: (ids: string[], sync: boolean, paymentAccounts?: Record<string, string | null>) => void
   error?: string
 }
 
+const withoutBorrower = (row: CicAccountChoice) => row.type === 'LOAN' && !row.holder
+
 /** A holder groups checkboxes, never permissions. Each bank account has its own id. */
-export function CicAccountSelection({ data, connected, busy, onSave, error }: Props) {
+export function CicAccountSelection({ data, connected, busy: saving, onSave, error }: Props) {
   const { t } = useTranslation()
   const privacy = useAppStore(s => s.hideAmounts)
   const [selected, setSelected] = useState(() => new Set(data.accounts.filter(a => a.selected).map(a => a.id)))
+  const lookup = useCicPaymentAccount()
+  const busy = saving || lookup.isPending
+  const [changes, setChanges] = useState(() => new Map<string, string | null>())
+  const payers = data.accounts.filter(a => a.type === 'CHECKING' && a.holder)
+  const canLink = payers.length > 0 && data.accounts.some(withoutBorrower)
+  // Regroup after saving, so a loan stays under the cursor while editing its payer.
   const groups = new Map<string, CicAccountChoice[]>()
+  const holderFor = (row: CicAccountChoice) => row.holder ?? payers.find(a => a.id === row.paymentAccountId)?.holder
   for (const account of data.accounts) {
-    const key = account.holder?.toUpperCase() ?? ''
+    const key = holderFor(account)?.toUpperCase() ?? ''
     if (!groups.has(key)) groups.set(key, [])
     groups.get(key)!.push(account)
   }
-  const changed = data.accounts.some(a => selected.has(a.id) !== a.selected)
+  const options = payers.map((a, index) => ({
+    value: a.id,
+    label: privacy ? t('sync.cic.selection.privateAccount', { number: index + 1 })
+      : [a.holder, a.lastDigits && '•• ' + a.lastDigits].filter(Boolean).join(' · '),
+  }))
+  const changePayment = (row: CicAccountChoice, id: string | null) => {
+    setChanges(previous => {
+      const next = new Map(previous)
+      if (id === (row.paymentAccountId ?? null)) next.delete(row.id)
+      else next.set(row.id, id)
+      return next
+    })
+  }
+  const findPayment = (row: CicAccountChoice) => {
+    lookup.mutate({ revision: data.revision, loanId: row.id }, {
+      onSuccess: ({ paymentAccountId }) => {
+        if (paymentAccountId && payers.some(a => a.id === paymentAccountId)) changePayment(row, paymentAccountId)
+      },
+    })
+  }
+  const changed = changes.size > 0 || data.accounts.some(a => selected.has(a.id) !== a.selected)
   const importNew = connected && data.accounts.some(a => !a.imported && selected.has(a.id))
   const toggle = (rows: CicAccountChoice[], checked: boolean) => {
     setSelected(previous => {
@@ -40,10 +72,19 @@ export function CicAccountSelection({ data, connected, busy, onSave, error }: Pr
       return next
     })
   }
-  const save = () => onSave(data.accounts.filter(a => selected.has(a.id)).map(a => a.id), importNew)
+  const save = () => onSave(
+    data.accounts.filter(a => selected.has(a.id)).map(a => a.id),
+    importNew,
+    changes.size > 0 ? Object.fromEntries(changes) : undefined,
+  )
+  const cancel = () => {
+    setSelected(new Set(data.accounts.filter(a => a.selected).map(a => a.id)))
+    setChanges(new Map())
+    lookup.reset()
+  }
 
   return (
-    <section className="flex flex-col gap-4 border-t border-border pt-5" aria-labelledby="cic-selection-title">
+    <section className="@container flex flex-col gap-4 border-t border-border pt-5" aria-labelledby="cic-selection-title">
       <div className="flex flex-col gap-1">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <Heading level={2} id="cic-selection-title">{t('sync.cic.selection.title')}</Heading>
@@ -56,14 +97,16 @@ export function CicAccountSelection({ data, connected, busy, onSave, error }: Pr
         <Text type="supporting" color="secondary">{t('sync.cic.selection.explain')}</Text>
         {!data.restricted && <Text type="supporting" color="secondary">{t('sync.cic.selection.future')}</Text>}
         {data.loansIncomplete && <Text type="supporting">{t('sync.cic.selection.loansIncomplete')}</Text>}
-        {groups.has('') && (
+        {canLink && <Text type="supporting" color="secondary">{t('sync.cic.selection.explainPayment')}</Text>}
+        {groups.get('')?.some(a => !canLink || !withoutBorrower(a)) && (
           <Text type="supporting" color="secondary">{t('sync.cic.selection.missingHolder')}</Text>
         )}
       </div>
       <div className="flex flex-col gap-4">
         {[...groups.values()].map((rows, index) => {
-          const holder = rows[0].holder
-          const label = !holder ? t('sync.cic.selection.unknown')
+          const holder = holderFor(rows[0])
+          const unknown = canLink && rows.every(withoutBorrower) ? 'sync.cic.selection.unassignedLoans' : 'sync.cic.selection.unknown'
+          const label = !holder ? t(unknown)
             : privacy ? t('sync.cic.selection.privateHolder', { number: index + 1 }) : holder
           const all = rows.every(row => selected.has(row.id))
           const some = rows.some(row => selected.has(row.id))
@@ -84,18 +127,58 @@ export function CicAccountSelection({ data, connected, busy, onSave, error }: Pr
                   const name = privacy ? `${type} · ${i + 1}` : row.name + suffix
                   const details = !row.selected && row.imported ? t('sync.cic.selection.paused')
                     : !row.imported ? t('sync.cic.selection.new') : undefined
+                  const lookingHere = lookup.variables?.loanId === row.id
+                  const linked = changes.has(row.id) ? changes.get(row.id) : row.paymentAccountId
                   return (
-                    <li key={row.id} className="flex min-w-0 items-center justify-between gap-3 py-2">
-                      <div className="min-w-0">
-                        <CheckboxInput
-                          label={name}
-                          description={!privacy && row.name.toLowerCase() !== type.toLowerCase() ? type : undefined}
-                          value={selected.has(row.id)}
-                          onChange={value => toggle([row], value)}
-                          isDisabled={busy}
-                        />
+                    <li key={row.id} className="flex min-w-0 flex-col gap-2 py-2">
+                      <div className="flex min-w-0 items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <CheckboxInput
+                            label={name}
+                            description={!privacy && row.name.toLowerCase() !== type.toLowerCase() ? type : undefined}
+                            value={selected.has(row.id)}
+                            onChange={value => toggle([row], value)}
+                            isDisabled={busy}
+                          />
+                        </div>
+                        {details && <Text type="supporting" color="secondary" className="shrink-0">{details}</Text>}
                       </div>
-                      {details && <Text type="supporting" color="secondary" className="shrink-0">{details}</Text>}
+                      {canLink && withoutBorrower(row) && (
+                        <div className="flex min-w-0 flex-col items-start gap-2 @sm:pl-8">
+                          <Selector
+                            id={`cic-payment-${row.id}`}
+                            label={t('sync.cic.selection.payment')}
+                            options={[{ value: 'none', label: t('sync.cic.selection.unlinked') }, ...options]}
+                            value={linked ?? 'none'}
+                            onChange={value => {
+                              lookup.reset()
+                              changePayment(row, value === 'none' ? null : value)
+                            }}
+                            isDisabled={busy}
+                            presentation="adaptive"
+                            width="100%"
+                          />
+                          {connected && data.canFindPaymentAccount && (
+                            <Button
+                              label={t('sync.cic.selection.lookup')}
+                              variant="secondary"
+                              isDisabled={busy}
+                              isLoading={lookingHere && lookup.isPending}
+                              onClick={() => findPayment(row)}
+                            />
+                          )}
+                          {lookingHere && lookup.isSuccess && (
+                            <span role="status">
+                              <Text type="supporting">{t(lookup.data.paymentAccountId ? 'sync.cic.selection.match' : 'sync.cic.selection.noMatch')}</Text>
+                            </span>
+                          )}
+                          {lookingHere && lookup.isError && (
+                            <FieldStatus type="error" variant="detached" message={t(
+                              getErrorStatus(lookup.error) === 409 ? 'sync.cic.selection.stale' : 'sync.cic.selection.lookupError',
+                            )} />
+                          )}
+                        </div>
+                      )}
                     </li>
                   )
                 })}
@@ -113,13 +196,14 @@ export function CicAccountSelection({ data, connected, busy, onSave, error }: Pr
               label={t('common.cancel')}
               variant="secondary"
               isDisabled={busy}
-              onClick={() => setSelected(new Set(data.accounts.filter(a => a.selected).map(a => a.id)))}
+              onClick={cancel}
             />
           )}
           <Button
             label={t(importNew ? 'sync.cic.selection.saveAndSync' : 'sync.cic.selection.save')}
             variant="primary"
-            isLoading={busy}
+            isLoading={saving}
+            isDisabled={lookup.isPending}
             onClick={save}
           />
         </div>

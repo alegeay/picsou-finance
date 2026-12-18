@@ -553,7 +553,11 @@ export const cicApi = {
   ...sidecarApi<CicSessionStatus, CicAuthInitResponse>('/cic'),
   getSelection: () =>
     api.get<CicSelection>('/cic/selection', { skipGlobalErrorRedirect: true }).then(r => r.data),
-  setSelection: (choice: { revision: string, selectedIds: string[] }) =>
+  findPaymentAccount: (choice: { revision: string, loanId: string }) =>
+    api.post<{ paymentAccountId: string | null }>('/cic/loan-payment-account', choice, {
+      timeout: 65_000, skipGlobalErrorRedirect: true,
+    }).then(r => r.data),
+  setSelection: (choice: { revision: string, selectedIds: string[], paymentAccounts?: Record<string, string | null> }) =>
     api.put<CicSelection>('/cic/selection', choice).then(r => r.data),
 
   // `bank` is the site the login is for: the two banks share the connector.

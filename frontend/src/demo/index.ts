@@ -1930,11 +1930,13 @@ const demoCicSelection: CicSelection = {
   needsReview: false,
   restricted: false,
   loansIncomplete: false,
+  canFindPaymentAccount: false,
   accounts: [],
 }
 handlers.set(key('GET', '/cic/status'), () => demoCicStatus)
 handlers.set(key('GET', '/cic/selection'), () => demoCicSelection)
 handlers.set(key('PUT', '/cic/selection'), () => demoCicSelection)
+handlers.set(key('POST', '/cic/loan-payment-account'), () => ({ paymentAccountId: null }))
 handlers.set(key('POST', '/cic/auth/initiate'), () => ({
   processId: null, mfaRequired: false, mfaType: null,
 }))

@@ -18,6 +18,7 @@ const emptySelection = {
   needsReview: false,
   restricted: false,
   loansIncomplete: false,
+  canFindPaymentAccount: false,
   accounts: [],
 } satisfies CicSelection
 
@@ -34,6 +35,7 @@ describe('demo CIC session contracts', () => {
     { method: 'GET', url: '/cic/status', expected: inactiveSession },
     { method: 'GET', url: '/cic/selection', expected: emptySelection },
     { method: 'PUT', url: '/cic/selection', expected: emptySelection },
+    { method: 'POST', url: '/cic/loan-payment-account', expected: { paymentAccountId: null } },
     { method: 'POST', url: '/cic/auth/initiate', expected: noConfirmation },
     { method: 'POST', url: '/cic/auth/reconnect', expected: noConfirmation },
     { method: 'POST', url: '/cic/auth/complete', expected: inactiveSession },

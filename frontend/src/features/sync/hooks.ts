@@ -327,6 +327,11 @@ export function useProviderReconnect(id: SidecarProviderId): UseMutationResult<S
   })
 }
 
+/** Read one loan on request only. A suggestion must still be confirmed in the selection. */
+export function useCicPaymentAccount() {
+  return useMutation({ mutationFn: cicApi.findPaymentAccount, retry: false })
+}
+
 /** Read the catalogue locally, including during a lapse in bank authentication. */
 export function useCicSelection() {
   const memberId = useProfileStore(s => s.activeMemberId)
