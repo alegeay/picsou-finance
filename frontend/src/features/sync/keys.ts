@@ -19,6 +19,8 @@ export const syncKeys = {
   natixis: () => [...syncKeys.all, 'natixis'] as const,
   premiereBrique: () => [...syncKeys.all, 'premiere-brique'] as const,
   cic: () => [...syncKeys.all, 'cic'] as const,
+  cicSelection: (memberId: number | null, completedAt?: string | null) =>
+    [...syncKeys.cic(), 'selection', memberId, completedAt] as const,
   amex: () => [...syncKeys.all, 'amex'] as const,
   fortuneo: () => [...syncKeys.all, 'fortuneo'] as const,
   corum: () => [...syncKeys.all, 'corum'] as const,

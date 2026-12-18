@@ -60,6 +60,7 @@ import type {
   PremiereBriqueSessionStatus,
   NatixisAuthInitResponse,
   CicSessionStatus,
+  CicSelection,
   CicAuthInitResponse,
   CicBank,
   AmexSessionStatus,
@@ -546,10 +547,14 @@ export const premiereBriqueApi = {
   clearSession: () => api.delete('/premiere-brique/session'),
 }
 
-// --- CIC and Crédit Mutuel online banking (livrets the PSD2 connection does not expose) ---
+// --- CIC and Crédit Mutuel deposits and loans ---
 
 export const cicApi = {
   ...sidecarApi<CicSessionStatus, CicAuthInitResponse>('/cic'),
+  getSelection: () =>
+    api.get<CicSelection>('/cic/selection', { skipGlobalErrorRedirect: true }).then(r => r.data),
+  setSelection: (choice: { revision: string, selectedIds: string[] }) =>
+    api.put<CicSelection>('/cic/selection', choice).then(r => r.data),
 
   // `bank` is the site the login is for: the two banks share the connector.
   initiateAuth: (login: string, password: string, bank: CicBank = 'CIC') =>

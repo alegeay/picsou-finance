@@ -1,8 +1,10 @@
+import type { ReactNode } from "react"
 import { Bank } from '@phosphor-icons/react'
 import { useTranslation } from "react-i18next"
 import { SidecarSessionPanel } from "@/components/sync/SidecarSessionPanel"
 
 interface CicPanelProps {
+  successSummary?: ReactNode
   onConnected?: () => void
   /** Start the stored-credentials reconnect on arrival (the Sync-all row sent the user here for it). */
   autoReconnect?: boolean
@@ -10,10 +12,10 @@ interface CicPanelProps {
 }
 
 /**
- * CIC and Crédit Mutuel online banking: the livrets and the PEL the PSD2 connection does not
- * expose. Both banks run the same site, so the login only adds which one it is for.
+ * CIC and Crédit Mutuel use the same platform for deposits and loans. The login
+ * adds the choice of site to the shared panel.
  */
-export function CicPanel({ onConnected, autoReconnect, onAutoReconnectStarted }: CicPanelProps = {}) {
+export function CicPanel({ onConnected, autoReconnect, onAutoReconnectStarted, successSummary }: CicPanelProps = {}) {
   const { t } = useTranslation()
   return (
     <SidecarSessionPanel
@@ -36,6 +38,7 @@ export function CicPanel({ onConnected, autoReconnect, onAutoReconnectStarted }:
       autoReconnect={autoReconnect}
       onAutoReconnectStarted={onAutoReconnectStarted}
       onConnected={onConnected}
+      successSummary={successSummary}
     />
   )
 }

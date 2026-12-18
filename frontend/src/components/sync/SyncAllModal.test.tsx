@@ -199,7 +199,7 @@ const CMES_ACCOUNT = {
   provider: 'Crédit Mutuel Épargne Salariale',
 }
 
-/** An account created by the CIC / Crédit Mutuel (livrets) sidecar (`CicSyncService.PROVIDER`). */
+/** An account created by the CIC / Crédit Mutuel sidecar (`CicSyncService.PROVIDER`). */
 const CIC_ACCOUNT = {
   ...TR_ACCOUNT,
   id: 7,
@@ -1046,12 +1046,12 @@ describe('SyncAllModal session providers', () => {
     expect(button).not.toHaveAttribute('aria-busy', 'true')
   }, 15_000)
 
-  it('lists and syncs a live CIC / Crédit Mutuel (livrets) session', async () => {
+  it('lists and syncs a live CIC / Crédit Mutuel session', async () => {
     cicStatus = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'SUCCESS' }
     apiPost.mockResolvedValue({ data: cicStatus })
     renderModal()
 
-    const row = (await screen.findByText('CIC / Crédit Mutuel (livrets)')).closest('li') as HTMLElement
+    const row = (await screen.findByText('CIC / Crédit Mutuel')).closest('li') as HTMLElement
     fireEvent.click(within(row).getByRole('button'))
     await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/cic/sync'))
     expect(navigate).not.toHaveBeenCalled()
@@ -1061,7 +1061,7 @@ describe('SyncAllModal session providers', () => {
     cicStatus = { ...AMUNDI_INACTIVE, syncStatus: 'FAILED', lastSyncError: 'SESSION_EXPIRED', canReconnect: true }
     renderModal()
 
-    const title = await screen.findByText('CIC / Crédit Mutuel (livrets)')
+    const title = await screen.findByText('CIC / Crédit Mutuel')
     const row = title.closest('li')
     if (!(row instanceof HTMLElement)) throw new Error('Missing CIC connection card')
     fireEvent.click(within(row).getByRole('button', { name: 'sync.all.reconnect' }))
@@ -1074,15 +1074,15 @@ describe('SyncAllModal session providers', () => {
     renderModal()
 
     expect(await screen.findByText('Trade Republic')).toBeInTheDocument()
-    expect(screen.queryByText('CIC / Crédit Mutuel (livrets)')).not.toBeInTheDocument()
+    expect(screen.queryByText('CIC / Crédit Mutuel')).not.toBeInTheDocument()
   })
 
   /** CIC asks for a confirmation in its app at least once a day, which only its tab can wait for. */
-  it('keeps an expired CIC / Crédit Mutuel (livrets) row with its accounts and routes to its tab', async () => {
+  it('keeps an expired CIC / Crédit Mutuel row with its accounts and routes to its tab', async () => {
     accountsFixture = [TR_ACCOUNT, CIC_ACCOUNT]
     renderModal()
 
-    const row = (await screen.findByText('CIC / Crédit Mutuel (livrets)')).closest('li') as HTMLElement
+    const row = (await screen.findByText('CIC / Crédit Mutuel')).closest('li') as HTMLElement
     expect(within(row).getByText('sync.all.sessionExpired')).toBeInTheDocument()
     fireEvent.click(within(row).getByRole('button'))
     await waitFor(() => expect(navigate).toHaveBeenCalledWith('/sync?tab=cic'))
@@ -1095,7 +1095,7 @@ describe('SyncAllModal session providers', () => {
     accountsFixture = [TR_ACCOUNT, CIC_ACCOUNT]
     renderModal()
 
-    const row = (await screen.findByText('CIC / Crédit Mutuel (livrets)')).closest('li') as HTMLElement
+    const row = (await screen.findByText('CIC / Crédit Mutuel')).closest('li') as HTMLElement
     fireEvent.click(within(row).getByRole('button'))
     await waitFor(() => expect(navigate).toHaveBeenCalledWith('/sync?tab=cic&reconnect=1'))
   })

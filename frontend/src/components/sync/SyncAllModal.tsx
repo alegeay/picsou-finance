@@ -380,7 +380,7 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
     useSidecarRow('cmes', 'Crédit Mutuel / CIC Épargne Salariale', 'Crédit Mutuel Épargne Salariale'),
     useSidecarRow('natixis', 'Natixis Interépargne'),
     // Crédit Mutuel also names Enable Banking accounts. Only match CIC by name.
-    useSidecarRow('cic', 'CIC / Crédit Mutuel (livrets)', 'CIC'),
+    useSidecarRow('cic', 'CIC / Crédit Mutuel', 'CIC'),
   ]
 
   const retryBankMutation     = useRetryBankSync()

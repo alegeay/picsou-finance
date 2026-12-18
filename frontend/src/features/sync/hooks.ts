@@ -3,9 +3,11 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import type { QueryKey, UseMutationResult, UseQueryResult } from '@tanstack/react-query'
 import { QUERY_STALE_TIMES } from '@/lib/constants'
 import { trackFeature } from '@/lib/telemetry'
+import { useProfileStore } from '@/stores/profile-store'
 import { useInvalidatingMutation } from '@/hooks/use-invalidating-mutation'
 import {
   bankSyncApi,
+  cicApi,
   trApi,
   cryptoExchangeApi,
   cryptoWalletApi,
@@ -323,6 +325,30 @@ export function useProviderReconnect(id: SidecarProviderId): UseMutationResult<S
     mutationFn: reconnect ?? (() => Promise.reject(new Error('This provider cannot reconnect from stored credentials'))),
     invalidates: [queryKey],
   })
+}
+
+/** Read the catalogue locally, including during a lapse in bank authentication. */
+export function useCicSelection() {
+  const memberId = useProfileStore(s => s.activeMemberId)
+  const { data: status } = useProviderStatus('cic')
+  const sync = useProviderSync('cic')
+  const connected = !!status?.isActive
+  const syncing = status?.syncStatus === 'QUEUED' || status?.syncStatus === 'RUNNING'
+  const enabled = (connected || !!status?.canReconnect) && !syncing
+  const key = syncKeys.cicSelection(memberId, status?.lastSyncCompletedAt)
+  const selection = useQuery({
+    queryKey: key,
+    queryFn: cicApi.getSelection,
+    enabled,
+    gcTime: 0,
+    retry: false,
+  })
+  const save = useInvalidatingMutation({
+    mutationFn: cicApi.setSelection,
+    writesTo: key,
+    invalidates: [...ACCOUNT_VIEWS, ['savings'], ['family'], ['analysis'], ['real-estate']],
+  })
+  return { selection, save, sync, connected, enabled }
 }
 
 /** Every session hook of one provider the shared panel renders, in a single call. */
