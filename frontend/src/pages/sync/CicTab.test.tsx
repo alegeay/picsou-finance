@@ -21,8 +21,8 @@ const accounts = [
 ]
 const choices = { bank: 'CREDIT_MUTUEL', revision: 'v1', needsReview: true, restricted: true, loansIncomplete: false, accounts }
 
-function mount(data = choices) {
-  get.mockImplementation(async (path: string) => ({ data: path === '/cic/status' ? status : data }))
+function mount(data = choices, session = status) {
+  get.mockImplementation(async (path: string) => ({ data: path === '/cic/status' ? session : data }))
   put.mockImplementation(async (_path: string, value: { selectedIds: string[] }) => ({
     data: { ...data, revision: 'v2', needsReview: false, restricted: true, accounts: accounts.map(a => ({ ...a, selected: value.selectedIds.includes(a.id) })) },
   }))
@@ -44,6 +44,19 @@ describe('CIC account selection', () => {
     expect(lou).toBePartiallyChecked()
     fireEvent.click(screen.getByRole('button', { name: 'sync.cic.selection.save' }))
     await waitFor(() => expect(put).toHaveBeenCalledWith('/cic/selection', { revision: 'v1', selectedIds: ['a', 'b'] }))
+    expect(post).not.toHaveBeenCalled()
+  })
+
+  it('allows local choices while the bank session has expired without starting a reconnect', async () => {
+    const expired = { ...status, isActive: false, syncStatus: 'FAILED', lastSyncError: 'SESSION_EXPIRED' }
+    mount(choices, expired)
+    await screen.findByRole('button', { name: 'sync.cic.reconnect' })
+    fireEvent.click(await screen.findByRole('checkbox', { name: /Lou Test/ }))
+    fireEvent.click(screen.getByRole('checkbox', { name: /LDDS/ }))
+    expect(screen.queryByRole('button', { name: 'sync.cic.selection.saveAndSync' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'sync.cic.selection.save' }))
+    await waitFor(() => expect(put).toHaveBeenCalledWith('/cic/selection', { revision: 'v1', selectedIds: ['a', 'd'] }))
+    await waitFor(() => expect(screen.getAllByText('sync.cic.selection.paused')).toHaveLength(2))
     expect(post).not.toHaveBeenCalled()
   })
 
