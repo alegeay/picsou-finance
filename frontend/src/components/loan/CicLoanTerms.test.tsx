@@ -139,7 +139,7 @@ describe('CIC loan terms in the edit form', () => {
     const { save } = edit({ fileFees: 150 })
     readContract.mockResolvedValue({ pages: contractPages([
       ['Montant du prêt 70000 EUR', 'Taux nominal 3,50 %'],
-      ['Montant du prêt 90000 EUR', 'Taux nominal 2,35 %', 'Frais de dossier 350 EUR', 'Cotisation mensuelle maximum 40 €'],
+      ['Montant du prêt 90000 EUR', 'Taux nominal 2,35 %', 'Frais de dossier 350 EUR', 'Cotisation mensuelle maximum 40 EUR'],
       ['Mentions légales'],
     ]) })
     choosePdf()
@@ -180,7 +180,7 @@ describe('CIC loan terms in the edit form', () => {
     expect(field('fileFees')).toHaveValue('')
     expect(save).not.toHaveBeenCalled()
     readContract.mockResolvedValue({ pages: contractPages([
-      ['Montant du prêt 9 500,00 EUR', 'Frais de dossier 190 €'],
+      ['Montant du prêt 9 500,00 EUR', 'Frais de dossier 190 EUR'],
     ]) })
     choosePdf()
     await screen.findByText('debt.bank.review')
@@ -191,7 +191,7 @@ describe('CIC loan terms in the edit form', () => {
 
   it('explains why a variable rate stays empty', async () => {
     edit()
-    readContract.mockResolvedValue({ pages: contractPages([['Taux débiteur 3 %', 'Type de taux : variable', 'Frais de dossier 75 €']]) })
+    readContract.mockResolvedValue({ pages: contractPages([['Taux débiteur 3 %', 'Type de taux : variable', 'Frais de dossier 75 EUR']]) })
     choosePdf()
     await screen.findByText('debt.bank.variableRate')
     expect(field('bank.nominal')).toHaveValue('')
