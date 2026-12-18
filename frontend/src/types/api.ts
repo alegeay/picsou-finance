@@ -346,6 +346,19 @@ export type LoanTerms = Partial<Pick<DebtInfo,
   'borrowedAmount' | 'interestRate' | 'monthlyPayment' | 'insuranceMonthly' | 'fileFees' | 'startDate' | 'endDate'
 >>
 
+/** Observations from a selected loan's latest bank consultation. Partial
+ * terms are provided only while no original principal is known. */
+export interface LoanSituation {
+  terms?: LoanTerms
+  grantedOn?: string
+  nextPaymentDate?: string
+  nextPaymentAmount?: number
+  remainingInstallments?: number
+  insuranceLinked?: boolean
+  insuranceAnnual?: number
+  variableRate?: number
+}
+
 /** How a bank card is debited; set by the Caisse d'Epargne sync on cards only. */
 export type CardNature = 'IMMEDIATE_DEBIT' | 'DEFERRED_DEBIT' | 'CREDIT'
 
@@ -423,6 +436,7 @@ export interface Account {
   isInsurerContract?: boolean
   /** Outstanding principal comes from the CIC / Crédit Mutuel overview. */
   isCicLoan?: boolean
+  loanSituation?: LoanSituation
   /** True when the member can switch this synced Enable Banking cash-ledger account to manual (#560). */
   canTakeOver?: boolean
 }

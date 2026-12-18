@@ -1,4 +1,4 @@
-- **Complete CIC and Crédit Mutuel loan terms from a PDF or a bank consultation (#1330).**
-  Review the suggested interest rate, monthly insurance, fees, payment, dates and
-  original amount before saving. The PDF stays in your browser. The bank's latest
-  outstanding principal continues to determine your net worth.
+- **CIC and Crédit Mutuel now fill in selected loans automatically (#1330).**
+  Sync reads available loan terms, the next payment and borrower insurance,
+  keeping existing entries intact. Bank balances still determine net worth.
+  You can complete missing terms from a PDF that stays in your browser.

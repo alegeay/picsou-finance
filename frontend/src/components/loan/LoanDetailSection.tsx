@@ -9,11 +9,11 @@ import { useAccounts, useLoanSummary } from '@/features/accounts/hooks'
 import { useMoney } from '@/hooks/use-money'
 import { useWidthTier } from '@/hooks/use-width-tier'
 import { formatDate, formatPercent, localeFromLanguage, toDate } from '@/lib/utils'
-import type { Account, DebtInfo, LoanInstallment, LoanSummary } from '@/types/api'
+import type { Account, LoanInstallment, LoanSummary } from '@/types/api'
 import { loanDuration } from './loan-duration'
 
 interface LoanDetailSectionProps {
-  account: Pick<Account, 'id' | 'debt' | 'isCicLoan'>
+  account: Pick<Account, 'id' | 'debt' | 'isCicLoan' | 'loanSituation' | 'sharePercent'>
   /** The page's clock: where "Today" stands on the schedule. */
   now: Date
 }
@@ -24,16 +24,17 @@ interface LoanDetailSectionProps {
  * (`loanFacts`), so neither card repeats them: the old page showed the remaining capital twice,
  * once in red, and nested three cards in a fourth.
  *
- * Nothing renders until the schedule loads, or when it cannot be computed: the summary holds the
- * wait, and the ownership editor below stays usable without debt details (issue #550).
+ * Without original principal the lender may still provide terms. They
+ * appear without a schedule. The ownership editor stays usable (issue #550).
  */
 export function LoanDetailSection({ account, now }: LoanDetailSectionProps) {
-  const { data } = useLoanSummary(account.id)
-  if (!data) return null
+  const { data } = useLoanSummary(account.id, !!account.debt)
+  const situation = account.loanSituation
+  if (!data && (!situation || account.debt)) return null
   return (
     <>
-      <LoanScheduleCard schedule={data.schedule} now={now} />
-      <LoanTermsCard summary={data.summary} debt={account.debt} bankPrincipal={account.isCicLoan} />
+      {data && <LoanScheduleCard schedule={data.schedule} now={now} />}
+      <LoanTermsCard summary={data?.summary} account={account} />
     </>
   )
 }
@@ -83,7 +84,9 @@ function formatRate(rate: number, locale: string): string {
  * than written as zero, and the cost in all only when it adds two of them up: alone, it would be
  * the interest a second time.
  */
-function LoanTermsCard({ summary, debt, bankPrincipal }: { summary: LoanSummary; debt: DebtInfo | undefined; bankPrincipal?: boolean }) {
+function LoanTermsCard({ summary, account }: { summary?: LoanSummary; account: LoanDetailSectionProps['account'] }) {
+  const { debt, loanSituation: bank, isCicLoan: bankPrincipal } = account
+  const terms = debt ?? bank?.terms
   const { t, i18n } = useTranslation()
   const money = useMoney()
   // The account a loan is tied to is the property it bought when the member linked one, or the
@@ -95,31 +98,52 @@ function LoanTermsCard({ summary, debt, bankPrincipal }: { summary: LoanSummary;
   // Two columns on a phone, three wider, as a property's characteristics.
   const [measure, tier] = useWidthTier<HTMLDivElement>()
 
-  const costs = [summary.totalInterestCost, summary.totalInsuranceCost, summary.fileFees].filter((cost) => cost > 0)
-  const months = summary.totalInstallments
-  const hasCosts = !bankPrincipal || months > 0
+  const costs = summary ? [summary.totalInterestCost, summary.totalInsuranceCost, summary.fileFees].filter((cost) => cost > 0) : []
+  const months = summary?.totalInstallments ?? 0
+  const hasCosts = summary && (!bankPrincipal || months > 0)
+  const share = (account.sharePercent ?? 100) / 100
+  const annualPremium = bank?.insuranceAnnual
+  const hasInsuranceLink = bank?.insuranceLinked && terms?.insuranceMonthly == null && annualPremium == null
+  if (!summary && !bank?.grantedOn && !hasInsuranceLink && annualPremium == null && bank?.variableRate == null && terms?.interestRate == null && !terms?.startDate
+    && terms?.insuranceMonthly == null && terms?.monthlyPayment == null && terms?.fileFees == null) return null
 
   return (
     <Card padding={5}>
       <Heading level={2}>{t('debt.terms')}</Heading>
       <MetadataList ref={measure} columns={tier === 'narrow' ? 2 : 3} className="mt-4">
-        <MetadataListItem label={t('debt.borrowedAmount')}>{money.amount(summary.totalCapitalCost)}</MetadataListItem>
-        {debt?.interestRate != null && (
-          <MetadataListItem label={t('debt.interestRate')}>{formatRate(debt.interestRate, locale)}</MetadataListItem>
+        {summary && <MetadataListItem label={t('debt.borrowedAmount')}>{money.amount(summary.totalCapitalCost)}</MetadataListItem>}
+        {terms?.interestRate != null && (
+          <MetadataListItem label={t('debt.interestRate')}>{formatRate(terms.interestRate, locale)}</MetadataListItem>
         )}
-        {debt?.startDate && (
-          <MetadataListItem label={t('debt.startDate')}>{formatDate(debt.startDate, locale)}</MetadataListItem>
+        {bank?.variableRate != null && (
+          <MetadataListItem label={t('debt.bank.variableNow')}>{formatRate(bank.variableRate, locale)}</MetadataListItem>
+        )}
+        {bank?.grantedOn && (
+          <MetadataListItem label={t('debt.bank.grantedOn')}>{formatDate(bank.grantedOn, locale)}</MetadataListItem>
+        )}
+        {terms?.startDate && (
+          <MetadataListItem label={t('debt.startDate')}>{formatDate(terms.startDate, locale)}</MetadataListItem>
+        )}
+        {!summary && terms?.monthlyPayment != null && (
+          <MetadataListItem label={t('debt.monthlyPayment')}>{money.amount(terms.monthlyPayment * share)}</MetadataListItem>
         )}
         {months > 0 && <MetadataListItem label={t('debt.duration')}>{loanDuration(months, t)}</MetadataListItem>}
         {hasCosts && <MetadataListItem label={t('debt.interest')}>{money.amount(summary.totalInterestCost)}</MetadataListItem>}
-        {bankPrincipal && debt?.insuranceMonthly != null && (
-          <MetadataListItem label={t('debt.insuranceMonthly')}>{money.amount(summary.monthlyInsurance)}</MetadataListItem>
+        {bankPrincipal && terms?.insuranceMonthly != null && (
+          <MetadataListItem label={t('debt.insuranceMonthly')}>{money.amount(summary?.monthlyInsurance ?? terms.insuranceMonthly * share)}</MetadataListItem>
         )}
-        {summary.totalInsuranceCost > 0 && (
+        {annualPremium != null && (
+          <MetadataListItem label={t('debt.bank.insuranceAnnual')}>{money.amount(annualPremium * share)}</MetadataListItem>
+        )}
+        {hasInsuranceLink && <MetadataListItem label={t('debt.insurance')}>{t('debt.bank.insuranceLinked')}</MetadataListItem>}
+        {summary && summary.totalInsuranceCost > 0 && (
           <MetadataListItem label={t('debt.insurance')}>{money.amount(summary.totalInsuranceCost)}</MetadataListItem>
         )}
-        {(summary.fileFees > 0 || (bankPrincipal && debt?.fileFees != null)) && (
+        {summary && (summary.fileFees > 0 || (bankPrincipal && terms?.fileFees != null)) && (
           <MetadataListItem label={t('debt.fileFees')}>{money.amount(summary.fileFees)}</MetadataListItem>
+        )}
+        {!summary && terms?.fileFees != null && (
+          <MetadataListItem label={t('debt.fileFees')}>{money.amount(terms.fileFees * share)}</MetadataListItem>
         )}
         {costs.length > 1 && (
           <MetadataListItem label={t('debt.creditCost')}>

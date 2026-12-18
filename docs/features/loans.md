@@ -25,12 +25,21 @@ and negated only at aggregation time:
 `LOAN` balance. If the overview also lists a monthly payment or original amount,
 the connector uses only a clearly identified outstanding balance. An ambiguous
 amount leaves the previous balance in place and raises a warning in the sync panel.
-The overview does not provide the terms needed for a schedule, so
-the connector leaves debt metadata alone. The detail page shows the member’s share
+Terms come from the selected loan’s own consultation page. The detail page shows the member’s share
 of the remaining balance as a positive amount and requests an amortization schedule
 only when debt details exist.
 
 ## Contract terms for synced loans
+
+During [native CIC and Crédit Mutuel sync](cic-banking.md#completing-loan-terms),
+Picsou fills previously empty debt fields, including explicitly stated zero values.
+Creating a debt row requires the original principal. Without it, partial terms stay
+visible in the owner's loan view. Where available, the next payment amount and date,
+remaining installment count, grant date, current variable rate and associated insurance
+are separate observations. A dated payment never supplies a regular monthly payment.
+The grant date does not start amortisation. Past debits drop out of the next payment
+display. Annual insurance stays annual. Only an explicit monthly premium can fill
+monthly insurance. A variable rate never supplies a fixed-rate projection.
 
 Owners of EUR loans synced through the CIC and Crédit Mutuel connector can complete
 the loan under **Edit**. Choose a French PDF agreement from the device, or request
@@ -58,7 +67,7 @@ For these accounts, the latest synced principal determines net worth, loan progr
 linked property equity and the current balance in the loan summary. The schedule and
 interest costs remain estimates at the stated terms. The server requires dates and an
 explicit rate (including zero) to project an amortisation schedule for these loans.
-The overview never replaces confirmed terms, including after a prepayment.
+Automatic completion leaves confirmed terms untouched, including after a prepayment.
 PostgreSQL V174 and the SQLite decimal codec preserve the rate to six decimals as a
 ratio, which keeps up to four decimal places in the percentage shown on the loan.
 

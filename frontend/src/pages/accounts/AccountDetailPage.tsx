@@ -142,11 +142,11 @@ export function AccountDetailPage() {
 
   const editDefaultValues: Partial<AccountFormData> | undefined = useMemo(() => {
     if (!account) return undefined
-    const debt = account.debt
+    const debt = account.debt ?? account.loanSituation?.terms
     return {
       name: account.name,
       type: account.type,
-      provider: (account.type === 'LOAN' ? debt?.lenderName ?? (account.isCicLoan ? account.provider : '') : account.provider) ?? '',
+      provider: (account.type === 'LOAN' ? account.debt?.lenderName ?? (account.isCicLoan ? account.provider : '') : account.provider) ?? '',
       currency: account.currency,
       currentBalance: account.type === 'CREDIT_CARD'
         ? Math.abs(account.currentBalance)
@@ -165,7 +165,7 @@ export function AccountDetailPage() {
             fileFees: debt.fileFees ?? undefined,
             startDate: debt.startDate ?? '',
             endDate: debt.endDate ?? '',
-            linkedAccountId: debt.linkedAccountId ?? undefined,
+            linkedAccountId: account.debt?.linkedAccountId ?? undefined,
           }
         : {}),
     }
@@ -367,10 +367,11 @@ export function AccountDetailPage() {
     }
     if (template === 'loan') {
       // What is owed reads as a positive amount in plain ink, as the Accounts page's debts do: a
-      // loan being repaid is not a loss, and the old page wrote it large and red. Without a
-      // schedule (no rate or term recorded), the balance alone, with no facts to go with it.
-      const { facts, footnote } = loanFacts(loan?.summary, account.sharePercent, locale, t, money, account.isCicLoan)
-      const bankNote = account.isCicLoan && account.debt ? t('debt.bank.estimate')
+      // loan being repaid is not a loss. Bank observations can stand alone without a schedule.
+      const { facts, footnote } = loanFacts(loan?.summary, account.sharePercent, locale, t, money,
+        account.isCicLoan, account.loanSituation, today)
+      const bankNote = account.isCicLoan && account.debt
+        ? (loan?.summary.totalInstallments ? t('debt.bank.estimate') : t('debt.bank.automatic'))
         : cicLoanId != null ? t('debt.bank.hint') : undefined
       return {
         label: t('accounts.stillOwed'),
@@ -562,7 +563,7 @@ export function AccountDetailPage() {
       ) : null}
 
       {/* Loan detail */}
-      {isLoan && account?.debt && <LoanDetailSection account={account} now={now} />}
+      {isLoan && account && (account.debt || account.loanSituation) && <LoanDetailSection account={account} now={now} />}
       {/* A mortgage split is independent from the property's and from the debt details:
           the editor lives outside the summary's loading and error branches so the split
           stays editable with or without debt details, for owners and co-owners

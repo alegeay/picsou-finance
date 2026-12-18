@@ -1,6 +1,6 @@
 import type { TFunction } from 'i18next'
 import type { MoneyFormatter } from '@/lib/money'
-import { formatLocalDate, formatNumber, formatPercent, formatShare, getCachedDateTimeFormat, toDate } from '@/lib/utils'
+import { formatDate, formatLocalDate, formatNumber, formatPercent, formatShare, getCachedDateTimeFormat, toDate } from '@/lib/utils'
 import { euroFundLabelKey, hasSyncedEuroFund } from '@/features/accounts/euro-fund'
 import type { Account, LoanSummary, PeerLoanDetail, RealEstatePropertyLine } from '@/types/api'
 import type { SummaryFact } from './AccountsSummaryCard'
@@ -176,12 +176,38 @@ export function loanFacts(
   t: TFunction,
   money: MoneyFormatter,
   bankPrincipal = false,
+  situation?: Account['loanSituation'],
+  today?: string,
 ): { facts: SummaryFact[]; footnote?: string } {
   const footnote = sharePercent != null && sharePercent < 100
     ? t('debt.facts.coOwnedNote', { percent: formatShare(sharePercent, locale) })
     : undefined
-  if (!summary) return { facts: [], footnote }
   const facts: SummaryFact[] = []
+  // A single dated debit need not repeat (deferment, last payment, variable
+  // schedule). Drop an expired observation instead of advancing it by a month.
+  const due = situation?.nextPaymentDate
+  const stale = due && today && due < today
+  const left = stale ? undefined : situation?.remainingInstallments
+  if (due && !stale) {
+    const amount = situation?.nextPaymentAmount
+    facts.push({
+      id: 'nextPayment',
+      label: t('debt.bank.nextPayment'),
+      value: amount == null ? formatDate(due, locale) : money.amount(amount),
+      detail: amount == null ? undefined : formatDate(due, locale),
+    })
+  }
+  const endDate = summary?.endDate ?? situation?.terms?.endDate
+  if (left != null && !endDate) {
+    facts.push({ id: 'remaining', label: t('debt.bank.remaining'), value: formatNumber(left, locale) })
+  }
+  if (!summary) {
+    if (endDate) facts.push({
+      id: 'end', label: t('debt.facts.end'), value: formatDate(endDate, locale),
+      detail: left != null ? t('debt.facts.paymentsLeft', { count: left }) : undefined,
+    })
+    return { facts, footnote }
+  }
   // "dont 450,76 € d'intérêts": the capital part is what is left of the payment.
   const interestDetail = summary.monthlyInterest > 0
     ? summary.monthlyInsurance > 0
@@ -192,16 +218,18 @@ export function loanFacts(
       : t('debt.facts.withInterest', { interest: money.amount(summary.monthlyInterest) })
     : undefined
   const partial = bankPrincipal && !summary.totalInstallments
-  if (!partial || summary.monthlyPayment > 0) {
+  const hasExactPayment = due && !stale && situation?.nextPaymentAmount === summary.monthlyPayment
+  if ((!partial || summary.monthlyPayment > 0) && !hasExactPayment) {
     facts.push({ id: 'payment', label: t('debt.monthlyPayment'), value: money.amount(summary.monthlyPayment), detail: interestDetail })
   }
-  if (summary.endDate) {
+  if (endDate) {
+    const remaining = left ?? (partial ? undefined : summary.remainingInstallments)
     facts.push({
       id: 'end',
       label: t('debt.facts.end'),
-      // "août 2043": the day of the last payment says nothing a month does not.
-      value: getCachedDateTimeFormat(locale, 'month-year-long', { month: 'long', year: 'numeric' }).format(toDate(summary.endDate)),
-      detail: partial ? undefined : t('debt.facts.paymentsLeft', { count: summary.remainingInstallments }),
+      value: bankPrincipal ? formatDate(endDate, locale)
+        : getCachedDateTimeFormat(locale, 'month-year-long', { month: 'long', year: 'numeric' }).format(toDate(endDate)),
+      detail: remaining != null ? t('debt.facts.paymentsLeft', { count: remaining }) : undefined,
     })
   }
   const remainingCost = Math.max(

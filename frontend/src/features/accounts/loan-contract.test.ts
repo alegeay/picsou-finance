@@ -19,6 +19,14 @@ describe('French loan offers extracted in the browser', () => {
     expect(JSON.stringify(pages)).not.toContain('IMMOBILIER')
   })
 
+  it('reads the situation labels without converting one payment or the approval date into loan terms', () => {
+    expect(terms('Taux débiteur (hors assurance) 2,375 % fixe', 'Montant initial 6 000 EUR',
+      'Date de fin prévisionnelle 12/02/2030', 'Montant prochaine échéance 152,70 EUR',
+      'Accordé le 24/09/2026', 'Assurance souscrite Assurance emprunteur associée',
+      'Échéances restantes 21')).toEqual({ borrowedAmount: 6000, interestRate: 0.02375, endDate: '2030-02-12' })
+    expect(terms('Taux débiteur (hors assurance) 4,25 % variable', 'TAEG 5 %')).toEqual({})
+  })
+
   it('never invents the initial capital, a nominal rate or a monthly amount from other charges', () => {
     expect(terms('TAEG fixe : 4,25 %', 'Taux annuel effectif global 3,80 %', 'Taux de l’assurance 0,25 %',
       'Capital restant dû 36 500 EUR', 'Frais de garantie 500,00 €', "Coût total de l'assurance 3 400,00 €",

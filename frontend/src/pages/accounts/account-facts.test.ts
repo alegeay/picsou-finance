@@ -141,6 +141,21 @@ describe('loanFacts', () => {
     expect(fact(known.facts, 'payment')?.value).toBe(money.amount(895))
   })
 
+  it('keeps the dated installment separate from a monthly estimate and prefers the bank count', () => {
+    const partial = { ...loan, totalInstallments: 0, monthlyPayment: 0, endDate: '2030-02-12' }
+    const bank = { nextPaymentDate: '2028-06-12', nextPaymentAmount: 152.7, remainingInstallments: 21 }
+    const { facts } = loanFacts(partial, null, locale, t, money, true, bank, '2028-06-10')
+    expect(fact(facts, 'nextPayment')).toMatchObject({ label: 'debt.bank.nextPayment', value: money.amount(152.7), detail: '12/06/2028' })
+    expect(fact(facts, 'payment')).toBeUndefined()
+    expect(fact(facts, 'end')).toMatchObject({ value: '12/02/2030', detail: 'debt.facts.paymentsLeft(21)' })
+    const after = loanFacts(partial, null, locale, t, money, true, bank, '2028-06-13')
+    expect(fact(after.facts, 'nextPayment')).toBeUndefined()
+    expect(fact(after.facts, 'end')?.detail).toBeUndefined()
+    const privateMoney = makeMoneyFormatter({ hidden: true, locale })
+    const masked = loanFacts(undefined, null, locale, t, privateMoney, true, bank, '2028-06-12')
+    expect(fact(masked.facts, 'nextPayment')?.value).toBe(privateMoney.amount(152.7))
+  })
+
   it('gives the payment, the end, what the loan still costs and the capital repaid, none of them coloured', () => {
     const { facts, footnote } = loanFacts(loan, null, locale, t, money)
 

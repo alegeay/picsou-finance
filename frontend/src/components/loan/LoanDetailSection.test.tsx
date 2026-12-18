@@ -143,6 +143,51 @@ describe('LoanDetailSection', () => {
     expect(screen.queryByText('debt.schedule')).not.toBeInTheDocument()
   })
 
+  it('distinguishes a grant and associated insurance from a start date and a monthly cost', () => {
+    vi.mocked(useLoanSummary).mockReturnValue({
+      data: { summary: { ...summary, totalInstallments: 0, monthlyInsurance: 0, totalInsuranceCost: 0 }, schedule: [] },
+    } as never)
+    render(
+      <MemoryRouter>
+        <LoanDetailSection account={{ id: 7, isCicLoan: true, debt: { ...debt, insuranceMonthly: null, startDate: null },
+          loanSituation: { grantedOn: '2024-07-14', insuranceLinked: true } }} now={NOW} />
+      </MemoryRouter>,
+    )
+    expect(value('debt.bank.grantedOn')).toHaveTextContent('14/07/2024')
+    expect(value('debt.insurance')).toHaveTextContent('debt.bank.insuranceLinked')
+    expect(screen.queryByText('debt.startDate')).not.toBeInTheDocument()
+    expect(screen.queryByText('debt.insuranceMonthly')).not.toBeInTheDocument()
+  })
+
+  it('displays the current variable rate separately, even before an initial amount is known', () => {
+    vi.mocked(useLoanSummary).mockReturnValue({ data: undefined } as never)
+    render(
+      <MemoryRouter>
+        <LoanDetailSection account={{ id: 8, isCicLoan: true, sharePercent: 50,
+          loanSituation: { variableRate: 0.045, terms: { insuranceMonthly: 20, fileFees: 0 } } }} now={NOW} />
+      </MemoryRouter>,
+    )
+    expect(value('debt.bank.variableNow')).toHaveTextContent('4,5 %')
+    expect(value('debt.insuranceMonthly')).toHaveTextContent('amount 10')
+    expect(value('debt.fileFees')).toHaveTextContent('amount 0')
+    expect(screen.queryByText('debt.borrowedAmount')).not.toBeInTheDocument()
+    expect(screen.queryByText('debt.interestRate')).not.toBeInTheDocument()
+    expect(useLoanSummary).toHaveBeenCalledWith(8, false)
+  })
+
+  it('shows an annual premium as reported without assuming a monthly cost or counting it twice', () => {
+    vi.mocked(useLoanSummary).mockReturnValue({ data: undefined } as never)
+    render(
+      <MemoryRouter>
+        <LoanDetailSection account={{ id: 8, isCicLoan: true,
+          loanSituation: { insuranceAnnual: 93.6, insuranceLinked: true } }} now={NOW} />
+      </MemoryRouter>,
+    )
+    expect(value('debt.bank.insuranceAnnual')).toHaveTextContent('amount 93.6')
+    expect(screen.queryByText('debt.insuranceMonthly')).not.toBeInTheDocument()
+    expect(screen.queryByText('debt.bank.insuranceLinked')).not.toBeInTheDocument()
+  })
+
   it('states the terms once, and none of the figures the summary above already gives', () => {
     renderSection()
 

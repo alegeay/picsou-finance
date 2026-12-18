@@ -6,7 +6,8 @@
 
 Enable Banking can return a CIC current account while missing savings accounts such as a
 Livret A, LDDS or PEL. Picsou reads current and savings balances directly from the CIC or
-Crédit Mutuel customer site. It also reads outstanding loan principal. Sync imports balances only.
+Crédit Mutuel customer site. Native sync also reads outstanding principal and available
+terms for selected loans. It imports no transaction history.
 One login can include accounts held by other people under a delegation.
 
 ## Choosing accounts
@@ -40,8 +41,8 @@ separately from deposits with no known holder. Each loan has its own
 asks the native connector for a suggestion using the active session. It reads a fresh
 overview and opens only the chosen loan's consultation link on the same bank.
 The link must identify a single account (`webid` or `rib`) on an allowed path.
-It never submits a form or starts a new login. Ordinary and scheduled syncs do not
-open loan details.
+This lookup never submits a form or starts a new login. Ordinary and scheduled syncs
+can read selected loans for terms. They leave repayment links and groupings untouched.
 
 The reader checks the full branch and account number in an explicitly labelled debit
 field. A generic RIB or French IBAN on a loan page needs a repayment heading in
@@ -62,11 +63,30 @@ clears the link.
 
 ### Completing loan terms
 
-On the loan page, the owner can choose **Edit** and then **Read PDF agreement**.
+Native sync automatically completes empty fields on new and existing selected loans.
+It uses the same overview and session as the balances. The product name does not need
+to match a list. A delegated connection keeps its existing choices. It waits for the
+member to select new loans. The catalogue is checked again inside the import transaction.
+Already entered amounts, including zero, dates and links are preserved.
+
+Only the native listing receives a loan scope. For each eligible row it can consult
+one same-site title link. Ambiguous numbers, repeated targets, actions, redirects,
+mismatched contract references or conflicting principal amounts prevent enrichment.
+Each loan gets up to five seconds including insurance, with a shared 20-second budget
+inside the listing timeout. Failure leaves the other loans and balance import independent.
+The older HTTP sidecar keeps its balance-only request and response format.
+
+When a loan identifies the associated borrower insurance, a direct link to the same bank's
+[policy consultation](https://gitlab.com/woob/woob/-/blob/master/modules/creditmutuel/browser.py#L202)
+can supply a single premium and its [frequency](https://gitlab.com/woob/woob/-/blob/master/modules/creditmutuel/pages.py#L1503-1542).
+The reader uses GET only. It never submits a policy selector, follows a redirect, downloads
+a PDF or saves a policy reference. A plain link cannot supply a monthly cost.
+
+For missing terms, the owner can choose **Edit** and then **Read PDF agreement**.
 The [loan form](loans.md#contract-terms-for-synced-loans) shows the page numbers beside
 suggestions. The file stays in the browser. **Fill from the bank** is a separate,
 optional consultation if the bank shows these terms on the loan detail page.
-Both actions fill empty fields for review. Only **Save** records the terms.
+These two optional actions fill empty fields for review. **Save** records those edits.
 
 `POST /api/cic/loan-terms` accepts only `{accountId}` with the local account ID.
 It requires an imported, selected EUR loan of the authenticated member at the connected
@@ -95,7 +115,10 @@ bank request applies to that import. Changing bank or member cannot transfer a c
 
 PostgreSQL V173 and SQLite V20 add `cic_account_selection`, keyed by member and bank.
 Its encrypted catalogue holds account identities, display labels, consent, prior
-visibility, review state and optional repayment links. Balances stay in the ledger. The catalogue survives
+visibility, review state, optional repayment links and the last loan observations.
+The account detail response includes optional `loanSituation` for the owner of the
+selected loan only. The selection API omits these observations. Balances and recorded
+debt terms stay in the ledger. The catalogue survives
 session renewal and disconnection. A corrupt catalogue fails the import. Soft-deleted
 accounts stay excluded. Proposed accounts disappear if a complete listing for their
 category no longer includes them.
@@ -137,7 +160,8 @@ confirmation. Employee savings (`cmes-auth`) has a separate session and still us
   the amount. Unknown, contradictory or repeated balance headings are ambiguous.
   An unlabelled overview must have a single marked euro amount in an unambiguous
   `ei_sdsf_solde` cell. Payments, initial and disbursed amounts,
-  limits and available credit cannot substitute for the remaining debt.
+  limits and available credit cannot substitute for the remaining debt. Revolving credit
+  needs an explicit outstanding debt label even when it has a single balance.
   A skipped row sets `loansIncomplete` and withholds `LOAN`
   from `categoriesRead` so a missing loan keeps its previous balance. A nested table,
   a second caption or account data outside a complete row fails the whole page.
@@ -353,6 +377,8 @@ two in Settings → Accounts.
   also cover incomplete pages, ambiguous loan tables, hidden markup, unknown balances
   and privacy of parser errors. Repayment tests cover identical suffixes, bad check
   digits, hidden or damaged markup, off-site links, redirects and stale revisions.
+  Loan tests cover selective automatic reads, fixed and variable rates, monthly and
+  annual insurance, incomplete contracts, duplicate links and existing manual fields.
 - `backend-rs/tests/integration/connectors/cic.rs` uses an explicit HTTP override.
   It covers legacy listing fallback, category-aware closure, failed imports, login
   quotas, member isolation, session revocation, expired revisions, visibility restoration,
